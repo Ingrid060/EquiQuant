@@ -4,13 +4,28 @@ import shlex
 
 from ..utils.logger import logger
 from ..utils.shell import ShellRunner
+from ..utils.paths import (
+    DEFAULT_AQT_RESULTS_DIR_NAME,
+    ENV_AQT_RESULTS_DIR,
+    ORIGINAL_BASE_DIR_NAME,
+    normalize_path,
+    resolve_workspace_dir,
+)
+
+
+# 支持的敏感度分析方法
+SUPPORTED_SENSITIVITY_METHODS = ["mse", "aumann_shapley"]
 
 
 class AutomaticQuantizationTool:
     """
     封装 AQT 的两步调用：
-    1) 计算敏感度，生成 mse_scores.json
-    2) 基于模板 + 敏感度，输出最终的 modelslim YAML
+    1) 计算敏感度，生成 sensitivity_scores.json
+    2) 基于模板 + 敏感度，输出最终的 hybrid_quant_schema
+
+    支持两种敏感度分析方法：
+    - "mse": EquiQuant 原生零阶方法（逐层 fake-quant + MSE/Cosine/KL）
+    - "aumann_shapley": Model Optimizer 路径积分 KL 损伤归因方法
     """
 
     def __init__(
@@ -28,9 +43,22 @@ class AutomaticQuantizationTool:
         self.quant_type = quant_type
 
         self.metric = self.config.get("sensitivity_metric", "mse")
-        self.results_root = os.path.abspath(
-            self.config.get("results_dir")
-            or os.path.join(self.workspace.get("base_dir", "workspace"), "aqt_results")
+        self.sensitivity_method = self.config.get("sensitivity_method", "mse")
+        if self.sensitivity_method not in SUPPORTED_SENSITIVITY_METHODS:
+            raise ValueError(
+                f"`sensitivity_method` must be one of {SUPPORTED_SENSITIVITY_METHODS}, "
+                f"but got '{self.sensitivity_method}'"
+            )
+        logger.info(f"AQT sensitivity method: {self.sensitivity_method}")
+
+        # 2026-12-04: 先取环境变量 EQ_AQT_RESULTS_DIR，再取配置里的 results_dir（GlobalConfig 已解析成绝对路径），
+        # 最后按工作区根目录下的 aqt_results。
+        self.results_root = resolve_workspace_dir(
+            self.config.get("results_dir"),
+            ENV_AQT_RESULTS_DIR,
+            DEFAULT_AQT_RESULTS_DIR_NAME,
+            normalize_path(self.workspace.get("base_dir") or ORIGINAL_BASE_DIR_NAME),
+            "aqt_results_dir",
         )
         self.omp_num_threads = int(self.config.get("omp_num_threads", 32))
         self.visible_devices = str(self.config.get("ascend_visible_devices", "0"))
@@ -41,6 +69,14 @@ class AutomaticQuantizationTool:
             self.results_root, self.quant_type, "sensitivity_scores.json"
         )
         self.priority_queue = []
+
+        # Model Optimizer 方法的输出路径
+        self.mo_hybrid_quant_schema_path = os.path.join(
+            self.results_root, self.quant_type, "mo_hybrid_quant_schema.json"
+        )
+        self.mo_layer_configs_path = os.path.join(
+            self.results_root, self.quant_type, "mo_layer_configs.json"
+        )
 
         # Save rules to JSON for launch.py
         os.makedirs(self.results_root, exist_ok=True)
@@ -66,7 +102,7 @@ class AutomaticQuantizationTool:
         upgrade_rules = self.tuning_strategy.get("upgrade_schemes", [])
         
         # Default path if no rule matches
-        default_path = ["w4a8_dynamic", "w8a8_default", "w8a8_dynamic", "float"]
+        default_path = ["w4a8_dynamic", "w8a8_default", "w8a8_dynamic", "w8a8_mxfp8", "w4a4_mxfp4", "float"]
 
         upgrades = []
         for name, data in scores.items():
@@ -85,7 +121,7 @@ class AutomaticQuantizationTool:
                 phase = i + 1
                 
                 # Skip invalid source configs for simulation
-                if source not in ["w4a8_dynamic", "w8a8_default", "w8a8_dynamic"]:
+                if source not in ["w4a8_dynamic", "w8a8_default", "w8a8_dynamic", "w8a8_mxfp8", "w4a4_mxfp4"]:
                     continue
                 
                 val = self._calculate_transition_value(data, source, target)
@@ -126,10 +162,13 @@ class AutomaticQuantizationTool:
         # Absolute Metric Reduction
         diff_metric = max(m_src - m_tgt, 0)
         
-        # Special case: w8_default -> w8_dynamic (No weight metric change in simulation)
+        # Special case: w8_default -> w8_dynamic / w8_mxfp8 (No weight metric change)
         # We still want to prioritize fixing sensitive layers first in Phase 1.
-        if source == "w8a8_default" and target == "w8a8_dynamic":
+        if source == "w8a8_default" and target in ("w8a8_dynamic", "w8a8_mxfp8"):
             return val8 # Higher metric value means more sensitive
+        # Special case: -> w4a4_mxfp4 (MXFP 4-bit, A5/A6 only): same weight-bit metric as score4
+        if target == "w4a4_mxfp4":
+            return val4
             
         return diff_metric
 
@@ -166,7 +205,14 @@ class AutomaticQuantizationTool:
             if curr["weight_bits"] == 4:
                 curr_cfg_name = "w4a8_dynamic"
             elif curr["weight_bits"] == 8:
-                curr_cfg_name = "w8a8_dynamic" if curr["act_scope"] == "per_token" else "w8a8_default"
+                if curr["act_scope"] == "per_token":
+                    curr_cfg_name = "w8a8_dynamic"
+                elif curr["act_scope"] == "per_tensor":
+                    curr_cfg_name = "w8a8_default"
+                elif curr["act_scope"] == "mxfp8":
+                    curr_cfg_name = "w8a8_mxfp8"
+                elif curr["act_scope"] == "mxfp4":
+                    curr_cfg_name = "w4a4_mxfp4"
 
             # A transition is valid if the source matches current state
             if source == curr_cfg_name:
@@ -199,9 +245,15 @@ class AutomaticQuantizationTool:
             elif target == "w8a8_dynamic":
                 curr["weight_bits"] = 8
                 curr["act_scope"] = "per_token"
+            elif target == "w8a8_mxfp8":
+                curr["weight_bits"] = 8
+                curr["act_scope"] = "mxfp8"
             elif target == "w4a8_dynamic":
                 curr["weight_bits"] = 4
                 curr["act_scope"] = "per_token"
+            elif target == "w4a4_mxfp4":
+                curr["weight_bits"] = 4
+                curr["act_scope"] = "mxfp4"
 
             logger.info(f"Applying Upgrade (Phase {active_phase}): {layer} -> {target}")
             upgraded_count += 1
@@ -241,6 +293,22 @@ class AutomaticQuantizationTool:
         return cmd
 
     def compute_sensitivity_scores_only(self, flag: bool = True):
+        """执行敏感度分析，根据配置的方法分发到对应的实现。
+
+        Args:
+            flag: True 执行分析，False 跳过
+        """
+        if not flag:
+            logger.info("Sensitivity analysis skipped!")
+            return
+
+        if self.sensitivity_method == "aumann_shapley":
+            self._compute_mo_sensitivity()
+        else:
+            self._compute_mse_sensitivity()
+
+    def _compute_mse_sensitivity(self):
+        """EquiQuant 原生零阶敏感度分析（MSE/Cosine/KL）。"""
         save_dir = os.path.join(self.results_root, self.quant_type)
         os.makedirs(save_dir, exist_ok=True)
 
@@ -252,19 +320,181 @@ class AutomaticQuantizationTool:
         quant_data_save_path = os.path.join(self.results_root, "calib_data.pt")
         os.makedirs(os.path.dirname(quant_data_save_path), exist_ok=True)
 
-        if flag:
-            compute_sensitivity_scores_cmd = self._compute_sensitivity_scores_cmd(
-                save_dir, quant_data_path, quant_data_save_path
+        compute_sensitivity_scores_cmd = self._compute_sensitivity_scores_cmd(
+            save_dir, quant_data_path, quant_data_save_path
+        )
+        success, stdout, stderr = ShellRunner.run_cmd(
+            compute_sensitivity_scores_cmd,
+            timeout=10800,
+            log_path=os.path.join(self.results_root, "compute_sensitivity_scores.log")
+        )
+        if not success or not os.path.exists(self.sensitivity_scores_save_path):
+            logger.error("Computing sensitivity scores (mse) failed.")
+
+    def _compute_mo_sensitivity(self):
+        """Model Optimizer Aumann-Shapley 敏感度分析（首次运行，完整分析）。"""
+        return self._run_mo_analysis(reuse_damage_model=False)
+
+    def resolve_with_higher_budget(self):
+        """方案B：精度不达标时，调大 effective_bits 重新调用 MO 求解。
+
+        利用 auto_quantize 的 checkpoint 机制，复用首次运行已计算的敏感度分数
+        （跳过前向+反向的 score estimation 阶段），仅以更大的 effective_bits
+        重新求解 ILP/LP，得到更宽松的混合精度配置。
+
+        每次调用将 effective_bits 增加 `effective_bits_step`，
+        直到达到 `effective_bits_max` 或精度达标。
+        """
+        current_bits = float(self.config.get("mo_effective_bits", 6.0))
+        step = float(self.config.get("mo_effective_bits_step", 0.5))
+        max_bits = float(self.config.get("mo_effective_bits_max", 16.0))
+
+        new_bits = current_bits + step
+        if new_bits > max_bits:
+            logger.warning(
+                f"effective_bits已达上限 {max_bits}（当前 {current_bits}），无法继续增大。"
             )
-            success, stdout, stderr = ShellRunner.run_cmd(
-                compute_sensitivity_scores_cmd,
-                timeout=10800,
-                log_path=os.path.join(self.results_root, "compute_sensitivity_scores.log")
-            )
-            if not success or not os.path.exists(self.sensitivity_scores_save_path):
-                logger.error("Computing sensitivity scores failed.")
+            return False
+
+        logger.info(
+            f"方案B 重求解：effective_bits {current_bits} → {new_bits} "
+            f"(step={step}, max={max_bits})"
+        )
+        self.config["mo_effective_bits"] = new_bits
+
+        result = self._run_mo_analysis(reuse_damage_model=True)
+        if result is None:
+            logger.error("MO 重求解失败。")
+            return False
+
+        return True
+
+    def _run_mo_analysis(self, reuse_damage_model: bool):
+        """执行 MO 敏感度分析（首次或重求解），在独立子进程中运行。
+
+        子进程隔离：MO 的 auto_quantize 会加载 57GB 模型到 NPU 并初始化 HCCL，
+        即使分析后 del model + gc + empty_cache，NPU 驱动层/HCCL 仍有残留状态，
+        导致主进程后续启动的 vLLM graph replay hang（31 分钟后 NPU error 507011）。
+        将 MO 分析放到子进程中，子进程退出后 NPU 资源由操作系统彻底回收，
+        主进程的 NPU context 从未被 MO 初始化，彻底避免污染。
+
+        Args:
+            reuse_damage_model: False=首次完整分析；True=复用 checkpoint 重求解
+        """
+        save_dir = os.path.join(self.results_root, self.quant_type)
+        os.makedirs(save_dir, exist_ok=True)
+
+        quant_data_path = self.config.get("quant_data_path")
+        if not quant_data_path:
+            logger.error("AQT requires `aqt_quant_data_path` in config.")
+            return None
+        quant_data_path = os.path.abspath(quant_data_path)
+
+        # 获取 disabled_layers（从 tuning_strategy 或 config 中）
+        disabled_layers = self.config.get("disabled_layers", [])
+
+        if reuse_damage_model:
+            logger.info("MO re-solve (方案B): reusing cached sensitivity scores...")
         else:
-            logger.info("Sensitivity analysis skipped!")
+            logger.info("Running Model Optimizer sensitivity analysis (aumann_shapley)...")
+
+        # --- 子进程隔离：参照 MSE 的 _compute_sensitivity_scores_cmd 模式 ---
+        # 1. 将 mo_config 和 disabled_layers 写入临时 JSON 文件
+        import tempfile
+        mo_config_json_path = os.path.join(save_dir, ".mo_config_tmp.json")
+        with open(mo_config_json_path, "w") as f:
+            # self.config 可能包含不可序列化的对象，只保存 MO 需要的字段
+            mo_config_subset = {}
+            for key in list(self.config.keys()):
+                val = self.config[key]
+                if isinstance(val, (str, int, float, bool, list, dict, type(None))):
+                    mo_config_subset[key] = val
+            json.dump(mo_config_subset, f, default=str)
+
+        disabled_layers_json_path = os.path.join(save_dir, ".disabled_layers_tmp.json")
+        with open(disabled_layers_json_path, "w") as f:
+            json.dump(disabled_layers, f)
+
+        result_json_path = os.path.join(save_dir, ".mo_result_tmp.json")
+
+        # 2. 构建子进程命令
+        # MO 分析用的 NPU 卡由 config 中 mo_visible_devices 指定（如 "6,7"），
+        # 不能用 self.visible_devices（量化用卡 2,3），否则 MO 会占用错误的卡。
+        mo_visible_devices = str(self.config.get("mo_visible_devices", self.visible_devices))
+        mo_omp_threads = str(self.config.get("mo_omp_num_threads", "32"))
+
+        cmd = (
+            f"export ASCEND_RT_VISIBLE_DEVICES={shlex.quote(mo_visible_devices)}; "
+            f"export OMP_NUM_THREADS={shlex.quote(mo_omp_threads)}; "
+            f"python -m src.aqt.run_mo_sensitivity "
+            f"--model-path {shlex.quote(self.base_model_path)} "
+            f"--calib-data-path {shlex.quote(quant_data_path)} "
+            f"--save-dir {shlex.quote(save_dir)} "
+            f"--sensitivity-scores-save-path {shlex.quote(self.sensitivity_scores_save_path)} "
+            f"--mo-config-json {shlex.quote(mo_config_json_path)} "
+            f"--disabled-layers-json {shlex.quote(disabled_layers_json_path)} "
+        )
+        if reuse_damage_model:
+            cmd += "--reuse-damage-model "
+        cmd += f"--result-json {shlex.quote(result_json_path)}"
+
+        # 3. 在子进程中执行 MO 分析
+        mo_log_path = os.path.join(self.results_root, "mo_sensitivity_subprocess.log")
+        success, stdout, stderr = ShellRunner.run_cmd(
+            cmd,
+            timeout=10800,  # 3 小时（首次分析可能很慢）
+            log_path=mo_log_path,
+        )
+
+        # 清理临时 JSON 文件
+        for tmp_path in [mo_config_json_path, disabled_layers_json_path]:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+        if not success or not os.path.exists(result_json_path):
+            logger.error(
+                f"MO sensitivity analysis subprocess failed. "
+                f"See log: {mo_log_path}"
+            )
+            return None
+
+        # 4. 读取子进程结果
+        with open(result_json_path, "r") as f:
+            result_summary = json.load(f)
+
+        # 清理结果临时文件
+        try:
+            os.remove(result_json_path)
+        except OSError:
+            pass
+
+        if result_summary.get("status") != "ok":
+            logger.error("MO sensitivity analysis subprocess returned failure status.")
+            return None
+
+        logger.info("MO sensitivity analysis subprocess completed successfully.")
+
+        # 5. 子进程已将完整结果保存到 save_dir 下的文件中。
+        # 主进程不持有 MO 的 Python 对象（这正是子进程隔离的关键），
+        # 只需检查关键输出文件是否存在，并复制 layer_configs。
+        result = {
+            "save_dir": save_dir,
+            "sensitivity_scores_save_path": self.sensitivity_scores_save_path,
+        }
+
+        # 将 MO 生成的 layer_configs 复制到 AQT 的 layer_configs_path
+        # 这样首 trial 会直接使用 MO 的最优配置，而无需走 launch.py 的启发式决策
+        if os.path.exists(self.mo_layer_configs_path):
+            import shutil
+            shutil.copy2(self.mo_layer_configs_path, self.layer_configs_path)
+            logger.info(
+                f"Copied MO layer_configs to {self.layer_configs_path} "
+                f"(first trial will use MO optimal config directly)"
+            )
+
+        return result
 
     def _run_cmd(
         self,
@@ -310,5 +540,12 @@ class AutomaticQuantizationTool:
 
         if not success:
             logger.error("AQT failed to get hybrid quant schema.")
+            # 打印子进程 stdout 末尾内容，便于定位 launch.py 的真实报错
+            # （shell.py 把 stdout 写入 run.log 但默认不回显到主日志）
+            if stdout:
+                tail = "\n".join(stdout.splitlines()[-50:])
+                logger.error(f"AQT launch stdout (tail 50 lines):\n{tail}")
+            if stderr:
+                logger.error(f"AQT launch stderr:\n{stderr}")
 
         return hybrid_quant_schema_path, hybrid_quant_schema_re_path

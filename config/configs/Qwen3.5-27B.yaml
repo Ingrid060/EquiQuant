@@ -54,7 +54,7 @@ aisbench_generation_kwargs:
   top_p: 0.95
   seed: null
   repetition_penalty: 1.03
-aisbench_log_dir: "workspace/aisbench_logs"
+aisbench_log_dir: "aisbench_logs"            # 相对路径按 workspace_base_dir 解析（2026-12-04，原值 "workspace/aisbench_logs"）
 aisbench_default_metric_keys:
   - "final_accuracy"
   - "accuracy"
@@ -106,7 +106,7 @@ vllm_args:
 # Automatic Quantization Tool (AQT)
 # -----------------------------------------------
 aqt_enabled: true
-aqt_results_dir: "workspace/aqt_results"
+aqt_results_dir: "aqt_results"   # 相对路径按 workspace_base_dir 解析（2026-12-04，原值 "workspace/aqt_results"）
 aqt_omp_num_threads: 32
 # TODO: 根据实际情况修改用的卡号
 aqt_ascend_visible_devices: "0"

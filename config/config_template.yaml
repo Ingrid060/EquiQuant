@@ -1,9 +1,18 @@
-base_model_path: "/home/weight/Qwen3-30B-A3B"
+base_model_path: "/tmp/models/Qwen3-30B-A3B"
 is_mm: false
 is_deepseek_v32: false
 
 # -----------------------------------------------
 # 工作区 (运行时文件)
+# 一次任务的全部产物都在 workspace_base_dir 下（相对路径按启动 main.py 的目录解析）：
+#   logs/equiquant_run.log        主日志
+#   aqt_results/                  敏感度分数、层配置
+#   current_run/                  本轮量化权重、量化日志、vllm_server.log、aisbench_results
+#   best_weights/                 达标权重归档
+#   aisbench_logs/                ais_bench 命令行输出日志
+#   aisbench_outputs/<时间戳>/     ais_bench 评测结果
+#   runtime/、tmp/                vLLM-Ascend、ais_bench 的运行时文件
+# 下面的 *_dir 若写相对路径，均按 workspace_base_dir 解析；也可用环境变量 EQ_WORKSPACE_BASE_DIR 覆盖根目录。
 # -----------------------------------------------
 workspace_base_dir: "workspace"
 workspace_current_run_dir: "current_run"
@@ -73,7 +82,9 @@ aisbench_generation_kwargs:
   top_p: 0.95
   seed: null
   repetition_penalty: 1.03
-aisbench_log_dir: "workspace/aisbench_logs"
+# 相对路径按 workspace_base_dir 解析（环境变量：EQ_AISBENCH_LOG_DIR、EQ_AISBENCH_WORK_DIR）
+aisbench_log_dir: "aisbench_logs"            # ais_bench 命令行输出日志（{数据集}_trial{轮次}.log）
+aisbench_work_dir: "aisbench_outputs"        # ais_bench 评测结果（predictions/results/summary），每次评测一个时间戳子目录
 aisbench_default_metric_keys:
   - "final_accuracy"
   - "accuracy"
@@ -114,6 +125,8 @@ vllm_args:
   max-num-batched-tokens: 16384
   gpu-memory-utilization: 0.9
   additional-config:
+    # ascend_scheduler_config 在 vLLM-Ascend < 0.30.0 需要，>= 0.30.0 已移除。
+    # 代码会自动检测 vllm-ascend 版本并按需剔除此字段，无需手动注释/删除。
     ascend_scheduler_config:
       enabled: false
     enable_cpu_binding: true
@@ -125,7 +138,7 @@ vllm_args:
 # Automatic Quantization Tool (AQT)
 # -----------------------------------------------
 aqt_enabled: true
-aqt_results_dir: "workspace/aqt_results"
+aqt_results_dir: "aqt_results"   # 相对路径按 workspace_base_dir 解析（环境变量：EQ_AQT_RESULTS_DIR）
 aqt_omp_num_threads: 32
 # TODO: 根据实际情况修改用的卡号
 aqt_ascend_visible_devices: "0"
@@ -133,8 +146,38 @@ aqt_ascend_visible_devices: "0"
 aqt_quant_data_path: "/home/f50049642/calib_data.txt"     # 必填：校准集路径
 aqt_quant_samples_num: 32
 aqt_quant_context_length: 2048
-# 敏感度指标 (必填：mse, cosine, relative_l2, kl_div 之一)
+# 敏感度分析方法: "mse" (EquiQuant 原生零阶方法) 或 "aumann_shapley" (Model Optimizer 路径积分方法)
+aqt_sensitivity_method: "aumann_shapley"
+# 敏感度指标 (仅 mse 方法使用: mse, cosine, relative_l2, kl_div 之一)
 aqt_sensitivity_metric: "mse"
+
+# --- Model Optimizer 配置 (仅 aumann_shapley 方法使用) ---
+# 敏感度分析方法 (aumann_shapley 或 gradient)
+aqt_mo_method: "aumann_shapley"
+# NPU 卡型号: 用于自动选择搜索空间 (A2/A3/A5/A6)
+# 留空则使用 aqt_mo_search_space 手动指定
+aqt_mo_npu_type: ""
+# 搜索空间: 逗号分隔的量化格式列表
+# 可选: int8, int8_per_token, int4_int8_per_token, mxfp8
+#   - int4_int8_per_token: 权重 INT4 (minmax) + 激活 INT8 per-token (W4A8, 与 EQ 的 w4a8_dynamic 对齐)
+# 留空则按 npu_type 自动选择:
+#   A2/A3 (910B/910C): int8,int8_per_token,int4_int8_per_token
+#   A5/A6 (950 系列):  int8,int8_per_token,int4_int8_per_token,mxfp8
+# aqt_mo_search_space: "int8,int8_per_token,int4_int8_per_token"
+# 有效比特约束 (ILP/LP 求解的位宽预算)
+aqt_mo_effective_bits: 6.0
+# effective_bits 增量步长 (方案B: 精度不达标时每次迭代增加的比特预算)
+aqt_mo_effective_bits_step: 0.5
+# effective_bits 最大值 (防止无限增长)
+aqt_mo_effective_bits_max: 16.0
+# 路径节点数 (仅 aumann_shapley, 更多点→更精确但更慢)
+aqt_mo_num_path_nodes: 2
+# 批大小
+aqt_mo_batch_size: 1
+# 设备 (npu 或 cpu)
+aqt_mo_device: "npu"
+# 可见设备 (默认与 aqt_ascend_visible_devices 相同)
+# aqt_mo_visible_devices: "0"
 
 # -----------------------------------------------
 # 量化器配置
@@ -205,6 +248,20 @@ quantization_template_config:
           dtype: "int4"
           symmetric: true
           method: "ssz"
+          ext:
+            group_size: 64
+
+      w8a8_mxfp8:
+        act:
+          scope: "per_block"
+          dtype: "mxfp8"
+          symmetric: true
+          method: "minmax"
+        weight:
+          scope: "per_block"
+          dtype: "mxfp8"
+          symmetric: true
+          method: "minmax"
 
     process:
       # TODO： 选择性开启 quarot
@@ -223,6 +280,8 @@ quantization_template_config:
             qconfig_ref: "w8a8_dynamic"
           - type: "linear_quant"
             qconfig_ref: "w8a8_default"
+          - type: "linear_quant"
+            qconfig_ref: "w8a8_mxfp8"
 
     save:
       - type: "ascendv1_saver"

@@ -9,6 +9,7 @@ from ..modules.quantizer import ModelslimQuantizer, LLMCompressorQuantizer
 from ..modules.server import VllmServer
 from ..modules.bencher import AisBencher
 from ..utils.logger import logger
+from ..utils.logger import logger
 
 
 QUANTIZER_MAPPING = {
@@ -20,6 +21,11 @@ QUANT_CONFIG_NAME = {
     "msmodelslim": "generated_modelslim_config.yaml",
     "llmcompressor": "generated_llmcompressor_config.py",
 }
+
+# Model Optimizer 不作为量化器使用（仅用于敏感度分析）
+# 当 quantization_tool == "modeloptimizer" 时，实际量化仍由 msmodelslim 或 llmcompressor 完成
+# 用户应设置 quantization_tool 为 msmodelslim/llmcompressor，
+# 并通过 aqt_sensitivity_method: "aumann_shapley" 启用 MO 敏感度分析
 
 
 class EquiQuantEngine:
@@ -43,6 +49,18 @@ class EquiQuantEngine:
         self.quantized_model_path = ""
 
         self.quantization_tool = config.get("quantization_tool", "msmodelslim")
+
+        # 如果用户设置 quantization_tool 为 "modeloptimizer"，自动切换为 msmodelslim
+        # 并强制使用 aumann_shapley 敏感度分析方法
+        if self.quantization_tool == "modeloptimizer":
+            logger.warning(
+                "quantization_tool='modeloptimizer' is deprecated as a quantizer. "
+                "Switching to 'msmodelslim' for actual quantization. "
+                "Model Optimizer will be used for sensitivity analysis only."
+            )
+            self.quantization_tool = "msmodelslim"
+            if "aqt" in config:
+                config["aqt"]["sensitivity_method"] = "aumann_shapley"
 
         # AQT 相关
         self.aqt_config = config.get("aqt") or {}
@@ -120,6 +138,26 @@ class EquiQuantEngine:
             base_model_path=self.config["base_model_path"],
             workspace=self.workspace,
         )
+        # 将 disabled_layers 传递给 AQT（供 Model Optimizer 方法使用）
+        self.aqt_tool.config["disabled_layers"] = self.config.get("disable_names", [])
+
+    # ------------------------------------------------------------------ #
+    # Convergence check
+    # ------------------------------------------------------------------ #
+    def _read_quant_plan(self, hybrid_quant_schema_re_path, quant_config_path):
+        """
+        本轮量化输入的原始字节：(hybrid_quant_schema_re.json, 本轮生成的量化配置文件)。
+        量化器的其余输入（quantization 配置、模型路径、回退层）在一次运行内不变，所以两轮的返回值
+        相同 => 量化得到的是同一份权重，再评测一遍不会产生新的信息，没有必要再量化、再评测。
+
+        2026-12-01 新增，取代原来的量化缓存（quant_cache）。夜间 20 轮实测：缓存只在"重启后的第 1 轮"
+        和"MO 重求解后配置没有变化"的第 19、20 轮命中；后一种情况命中后仍是把第 18 轮的权重又评了
+        两遍（三次结果完全相同），现在改为检测到这种情况直接停止迭代。
+        """
+        parts = []
+        for path in (hybrid_quant_schema_re_path, quant_config_path):
+            parts.append(open(path, "rb").read() if path and os.path.exists(path) else b"")
+        return tuple(parts)
 
     def _assess_results(self, results):
         """
@@ -180,11 +218,27 @@ class EquiQuantEngine:
         min_step = int(self.aqt_config.get("min_layer_step", 1))
         max_step = int(self.aqt_config.get("max_layer_step", 15))
         gap_threshold = float(self.aqt_config.get("gap_threshold", 0.05)) # Gap > 5% is "large"
-        
-        # Reset stateful config
-        if os.path.exists(self.aqt_tool.layer_configs_path):
-            os.remove(self.aqt_tool.layer_configs_path)
 
+        # Reset stateful config
+        # 注意：当使用 aumann_shapley 方法时，MO 已生成最优 layer_configs，
+        # 保留它让首 trial 直接使用 MO 的最优配置；后续 trial 仍走自适应回退
+        sensitivity_method = self.aqt_config.get("sensitivity_method", "mse")
+        if sensitivity_method == "aumann_shapley":
+            # MO 方法：保留 MO 生成的 layer_configs（如果存在）
+            if os.path.exists(self.aqt_tool.layer_configs_path):
+                logger.info(
+                    "Using Model Optimizer generated layer_configs for first trial "
+                    "(optimal config from ILP/LP solver)."
+                )
+            else:
+                logger.info("MO layer_configs not found, will use launch.py heuristic.")
+        else:
+            # MSE 方法：重置 layer_configs（原逻辑）
+            if os.path.exists(self.aqt_tool.layer_configs_path):
+                os.remove(self.aqt_tool.layer_configs_path)
+
+        # 上一轮的量化输入，用于收敛检测（见 _read_quant_plan）
+        prev_quant_plan = None
         while True:
             self.run_id += 1
             logger.info(f"\n{'=' * 20} Trial {self.run_id} (Adaptive Search) {'=' * 20}")
@@ -222,10 +276,38 @@ class EquiQuantEngine:
                     quant_log_path=quant_log_path,
                 )
 
+                # 收敛检测（2026-12-01）：量化器构造时已经写出本轮的量化配置文件，所以这里读到的是本轮的输入。
+                # 与上一轮完全相同 => MO 重求解没有改变配置，再量化得到的是同一份权重，评测只是重复一遍，
+                # 直接停止迭代（夜间实测：15.0 bit 之后 MO 的解不再变化，第 19、20 轮就是重复评测）。
+                quant_plan = self._read_quant_plan(hybrid_quant_schema_re_path, quant_config_path)
+                if quant_plan == prev_quant_plan:
+                    logger.info(
+                        f"Quantization inputs (schema_re + generated config) are identical to "
+                        f"Trial {self.run_id - 1}: the re-solve did not change the config. Stopping."
+                    )
+                    break
+                prev_quant_plan = quant_plan
+
+                # 2026-11-27: 量化前先清掉上一轮留下的产物。msmodelslim 只往 save_path 里写、不删
+                # 旧文件；分片数变化时（实测 8 片 -> 9 片）新旧分片会在同一目录并存，vLLM 按通配符
+                # 把目录下全部 *.safetensors 都加载进来（实测 0/17 片、58.41 GiB），随后在权重加载
+                # 阶段报 'AscendMergedColumnParallelLinear' object has no attribute 'data'。
+                if os.path.exists(quant_weights_path):
+                    shutil.rmtree(quant_weights_path)
                 quantized_model_path = quantizer.run()
                 if not quantized_model_path or not os.path.exists(quantized_model_path):
                     logger.error("Quantization failed. Stopping.")
                     break
+
+                # Wait for NPU HBM to fully release after quantization process exits.
+                # vLLM-Ascend _init_device() checks free memory at startup; if the
+                # quantization process (msmodelslim on different NPU cards) just exited,
+                # the driver/HBM回收 has a delay, causing transient free-memory shortage
+                # (e.g. 31.57GB free vs 48.77GB needed at 0.8 util). 30s sleep ensures
+                # full HBM回收 before vLLM probes free memory.
+                import time as _time_quant
+                logger.info("Quantization done. Waiting 30s for NPU HBM release before vLLM startup...")
+                _time_quant.sleep(30)
 
                 # Step 3: Serving
                 vllm_log_path = os.path.join(current_run_dir, "vllm_server.log")
@@ -233,6 +315,7 @@ class EquiQuantEngine:
                     model_path=quantized_model_path,
                     server_config=self.config["vllm_server"],
                     log_file_path=vllm_log_path,
+                    cwd=self.workspace["base_dir"],
                 )
 
                 if not server.start():
@@ -240,20 +323,75 @@ class EquiQuantEngine:
                     break
 
                 # Step 4: Benchmarking with Early Stopping
+                # 方案B：warmup 失败自动重试（最多 1 次）。
+                # Trial 2 出现 NPU graph replay hang（31 分钟后超时崩溃），根因怀疑
+                # 是 MO 敏感度分析后 NPU 共享内存/HCCL 状态残留。方案C（mo_sensitivity.py
+                # 清理增强）治本，此处兜底：检测到 warmup 失败信号后重启 vLLM 重跑评测，
+                # 避免一次偶发 hang 直接判 0.0% 浪费整个 trial。
                 def check_accuracy(alias, acc):
                     target_cfg = self.target_accuracies.get(alias)
                     lower, _ = self._calculate_bounds(target_cfg)
                     return acc >= lower
 
-                bencher = AisBencher(
-                    eval_config=self.evaluation_config,
-                    server_config=self.config["vllm_server"],
-                    quantized_model_path=quantized_model_path,
-                    current_run_dir=current_run_dir,
-                    run_id=self.run_id,
-                )
-                self.last_results = bencher.run(early_stop_fn=check_accuracy)
-                logger.info(f"Trial {self.run_id} Results (Partial/Full): {self.last_results}")
+                max_bench_retries = 1
+                bench_attempt = 0
+                while True:
+                    bencher = AisBencher(
+                        eval_config=self.evaluation_config,
+                        server_config=self.config["vllm_server"],
+                        quantized_model_path=quantized_model_path,
+                        current_run_dir=current_run_dir,
+                        run_id=self.run_id,
+                        child_cwd=self.workspace["base_dir"],
+                    )
+                    self.last_results = bencher.run(early_stop_fn=check_accuracy)
+                    logger.info(
+                        f"Trial {self.run_id} Results (Partial/Full): {self.last_results}"
+                    )
+
+                    # 方案B：warmup 失败检测 + 重试
+                    if (
+                        bencher.last_warmup_failed
+                        and bench_attempt < max_bench_retries
+                    ):
+                        bench_attempt += 1
+                        logger.warning(
+                            f"Warmup failure detected (attempt {bench_attempt}/"
+                            f"{max_bench_retries}). Restarting vLLM and re-benchmarking..."
+                        )
+                        # 停止当前 vLLM，彻底清理 NPU 状态后重启
+                        server.stop()
+                        import time as _time_warmup
+                        import gc as _gc_warmup
+                        import torch as _torch_warmup
+                        _time_warmup.sleep(10)
+                        _gc_warmup.collect()
+                        if _torch_warmup.npu.is_available():
+                            _torch_warmup.npu.synchronize()
+                            _torch_warmup.npu.empty_cache()
+                            _gc_warmup.collect()
+                            _torch_warmup.npu.empty_cache()
+                        # 清理 vLLM 可能残留的共享内存段
+                        try:
+                            import glob as _glob_warmup
+                            for _shm in _glob_warmup.glob("/dev/shm/vllm*"):
+                                try:
+                                    os.remove(_shm)
+                                except OSError:
+                                    pass
+                        except Exception:
+                            pass
+                        _time_warmup.sleep(20)
+                        logger.info("NPU cleaned. Restarting vLLM for re-benchmark...")
+                        # 重启 vLLM
+                        if not server.start():
+                            logger.error(
+                                "VLLM failed to restart after warmup failure. "
+                                "Keeping current results."
+                            )
+                            break
+                        continue
+                    break
 
                 # Step 5: Adaptive Assessment
                 status = self._assess_results(self.last_results)
@@ -289,7 +427,49 @@ class EquiQuantEngine:
                 logger.info(f"Accuracy shortfall: {max_gap:.4f}. Adaptive step size K = {k} layers.")
                 
                 # Apply Upgrades to State
-                self.aqt_tool.apply_upgrades(k)
+                # 方案B：aumann_shapley 方法下，精度不达标时调大 effective_bits
+                # 重新调用 MO 求解（复用缓存的敏感度分数），替代 EQ 的逐层贪心回退。
+                # MSE 方法保持原有的 apply_upgrades 逐层回退逻辑。
+                if sensitivity_method == "aumann_shapley":
+                    # MO 敏感度分析需要加载完整模型到相同 NPU 卡，必须先停 vllm 释放显存，否则 OOM
+                    if "server" in locals() and server.process.process:
+                        server.stop()
+                        import time as _time
+                        _time.sleep(5)  # 等待 NPU 显存回收
+                    re_solved = self.aqt_tool.resolve_with_higher_budget()
+                    # MO 分析在主进程内加载 60GB 模型到 NPU 6,7；即使 mo_sensitivity.py
+                    # 末尾 del model + empty_cache，MO 内部 observer/checkpoint 可能仍持有
+                    # tensor 引用致 HBM 不释放（实测 NPU 7 残留 ~30GB）。下一 trial 的
+                    # vLLM 在 NPU 6,7 启动需 48.77GB @ 0.8 util，残留显存会致启动失败。
+                    # 显式二次清理 + 30s 等待，确保 HBM 真正回收。
+                    import gc as _gc_re
+                    import torch as _torch_re
+                    _gc_re.collect()
+                    if _torch_re.npu.is_available():
+                        _torch_re.npu.synchronize()
+                        _torch_re.npu.empty_cache()
+                        _gc_re.collect()
+                        _torch_re.npu.empty_cache()
+                    # 方案C：清理 /dev/shm 共享内存段（同 mo_sensitivity.py 末尾逻辑）
+                    try:
+                        import glob as _glob_re
+                        for _shm_re in _glob_re.glob("/dev/shm/vllm*") + _glob_re.glob("/dev/shm/nccl-*") + _glob_re.glob("/dev/shm/torch_*"):
+                            try:
+                                os.remove(_shm_re)
+                            except OSError:
+                                pass
+                    except Exception:
+                        pass
+                    _time.sleep(30)
+                    logger.info("MO re-solve done. NPU cleaned + 30s waited for HBM release.")
+                    if not re_solved:
+                        logger.info(
+                            "effective_bits已达上限，MO无法提供更宽松的配置。"
+                            "停止迭代。"
+                        )
+                        break
+                else:
+                    self.aqt_tool.apply_upgrades(k)
                 # Note: Next iteration will use the updated layer_configs_path in self.aqt_tool.run()
 
             finally:

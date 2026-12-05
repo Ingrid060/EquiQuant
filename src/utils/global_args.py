@@ -2,6 +2,18 @@ import copy
 import os
 import yaml
 
+from .paths import (
+    DEFAULT_AISBENCH_LOG_DIR_NAME,
+    DEFAULT_AISBENCH_WORK_DIR_NAME,
+    DEFAULT_AQT_RESULTS_DIR_NAME,
+    DEFAULT_LOGS_DIR_NAME,
+    ENV_AISBENCH_LOG_DIR,
+    ENV_AISBENCH_WORK_DIR,
+    ENV_AQT_RESULTS_DIR,
+    resolve_workspace_base_dir,
+    resolve_workspace_dir,
+)
+
 _GLOBAL_CONFIG = None
 
 DEFAULT_GENERATION_KWARGS = {
@@ -21,6 +33,9 @@ DEFAULT_VLLM_ARGS = {
     "max-num-batched-tokens": 8192,
     "gpu-memory-utilization": 0.9,
     "additional-config": {
+        # ascend_scheduler_config 在 vLLM-Ascend < 0.30.0 需要，>= 0.30.0 已移除。
+        # 此处保留默认值以保证低版本兼容；server.py 在运行时按 vllm-ascend 版本
+        # 自动过滤高版本已移除的字段（_filter_additional_config），无需在此条件化。
         "ascend_scheduler_config": {"enabled": False},
         "enable_cpu_binding": True,
         "enable_weight_nz_layout": True,
@@ -44,12 +59,38 @@ class GlobalConfig:
             raise ValueError("`base_model_path` must be provided in config/config.yaml")
         normalized["base_model_path"] = base_model_path
 
+        # 2026-12-04: 工作区下的全部目录统一在这里解析成绝对路径（环境变量 -> config.yaml -> 默认值），
+        # 详见 utils/paths.py。aisbench_log_dir / aqt_results_dir 写相对路径时按 workspace_base_dir 解析
+        # （原来按启动 main.py 的目录解析，会散落在 EquiQuant 目录下）。
+        workspace_base_dir = resolve_workspace_base_dir(cfg.get("workspace_base_dir"))
         normalized["workspace"] = {
-            "base_dir": cfg.get("workspace_base_dir", "workspace"),
+            "base_dir": workspace_base_dir,
             "current_run_dir": cfg.get("workspace_current_run_dir", "current_run"),
             "best_weights_dir": cfg.get("workspace_best_weights_dir", "best_weights"),
             "quant_weights_dir": cfg.get(
                 "workspace_quant_weights_dir", "quantized_weights"
+            ),
+            "log_dir": os.path.join(workspace_base_dir, DEFAULT_LOGS_DIR_NAME),
+            "aisbench_log_dir": resolve_workspace_dir(
+                cfg.get("aisbench_log_dir"),
+                ENV_AISBENCH_LOG_DIR,
+                DEFAULT_AISBENCH_LOG_DIR_NAME,
+                workspace_base_dir,
+                "aisbench_log_dir",
+            ),
+            "aisbench_work_dir": resolve_workspace_dir(
+                cfg.get("aisbench_work_dir"),
+                ENV_AISBENCH_WORK_DIR,
+                DEFAULT_AISBENCH_WORK_DIR_NAME,
+                workspace_base_dir,
+                "aisbench_work_dir",
+            ),
+            "aqt_results_dir": resolve_workspace_dir(
+                cfg.get("aqt_results_dir"),
+                ENV_AQT_RESULTS_DIR,
+                DEFAULT_AQT_RESULTS_DIR_NAME,
+                workspace_base_dir,
+                "aqt_results_dir",
             ),
         }
 
@@ -177,7 +218,9 @@ class GlobalConfig:
                 "directory": cfg.get("aisbench_model_directory"),
                 "use_chat_template": use_chat_template,
             },
-            "log_dir": cfg.get("aisbench_log_dir", "workspace/aisbench_logs"),
+            "log_dir": normalized["workspace"]["aisbench_log_dir"],
+            # ais_bench 的评测结果目录（--work-dir），每次评测在其下新建一个时间戳子目录
+            "work_dir": normalized["workspace"]["aisbench_work_dir"],
             "default_metric_keys": cfg.get(
                 "aisbench_default_metric_keys", ["final_accuracy", "accuracy", "score"]
             ),
@@ -222,24 +265,44 @@ class GlobalConfig:
                 f"`aqt_sensitivity_metric` must be one of ['mse', 'cosine', 'relative_l2', 'kl_div'], but got '{metric}'"
             )
 
-        default_aqt_results = os.path.join(
-            normalized["workspace"]["base_dir"], "aqt_results"
-        )
+        # 敏感度分析方法: "mse" (EquiQuant 原生零阶方法) 或 "aumann_shapley" (Model Optimizer 路径积分方法)
+        sensitivity_method = cfg.get("aqt_sensitivity_method", "mse")
+        if sensitivity_method not in ["mse", "aumann_shapley"]:
+            raise ValueError(
+                f"`aqt_sensitivity_method` must be one of ['mse', 'aumann_shapley'], but got '{sensitivity_method}'"
+            )
+
         normalized["aqt"] = {
             "is_mm": cfg.get("is_mm", False),
             "is_deepseek_v32": cfg.get("is_deepseek_v32", False),
-            "results_dir": cfg.get("aqt_results_dir", default_aqt_results),
+            "results_dir": normalized["workspace"]["aqt_results_dir"],
             "omp_num_threads": cfg.get("aqt_omp_num_threads", 32),
             "ascend_visible_devices": cfg.get("aqt_ascend_visible_devices", "0"),
             "quant_data_path": cfg.get("aqt_quant_data_path"),
             "quant_samples_num": cfg.get("aqt_quant_samples_num", 128),
             "quant_context_length": cfg.get("aqt_quant_context_length", 4096),
             "sensitivity_metric": metric,
+            "sensitivity_method": sensitivity_method,
             "initial_budget_mb": cfg.get("aqt_initial_budget_mb", 2500),
             "budget_step_mb": cfg.get("aqt_budget_step_mb", 500),
             "budget_step_down_mb": cfg.get("aqt_budget_step_down_mb", 250),
             "min_budget_mb": cfg.get("aqt_min_budget_mb", 0),
             "max_budget_mb": cfg.get("aqt_max_budget_mb", 12000),
+            # Model Optimizer aumann_shapley 方法的配置
+            "mo_method": cfg.get("aqt_mo_method", "aumann_shapley"),
+            "mo_search_space": cfg.get("aqt_mo_search_space", ""),
+            "mo_npu_type": cfg.get("aqt_mo_npu_type", ""),
+            "mo_effective_bits": cfg.get("aqt_mo_effective_bits", 6.0),
+            "mo_effective_bits_step": cfg.get("aqt_mo_effective_bits_step", 0.5),
+            "mo_effective_bits_max": cfg.get("aqt_mo_effective_bits_max", 16.0),
+            "mo_num_path_nodes": cfg.get("aqt_mo_num_path_nodes", 2),
+            "mo_num_score_steps": cfg.get("aqt_mo_num_score_steps", 0),
+            "mo_batch_size": cfg.get("aqt_mo_batch_size", 1),
+            "mo_device": cfg.get("aqt_mo_device", cfg.get("quantization_device", "npu")),
+            "mo_visible_devices": cfg.get(
+                "aqt_mo_visible_devices",
+                cfg.get("aqt_ascend_visible_devices", "0"),
+            ),
         }
 
         return normalized

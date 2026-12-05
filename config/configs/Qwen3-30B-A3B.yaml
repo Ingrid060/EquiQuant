@@ -1,25 +1,44 @@
-base_model_path: "/home/weight/Qwen3-30B-A3B"
+################## model：The new Qwen3-30B-A3B 20261102 #############################
+base_model_path: "/tmp/models/Qwen3-30B-A3B"
+#base_model_path: "/tmp/models/Qwen3.5-35B-A3B"
 is_mm: false
 is_deepseek_v32: false
 
 # -----------------------------------------------
 # 工作区 (运行时文件)
 # -----------------------------------------------
-workspace_base_dir: "workspace"
+workspace_base_dir: "/opt/wyy/code/EquiQuant"
 workspace_current_run_dir: "current_run"
 workspace_best_weights_dir: "best_weights"
 workspace_quant_weights_dir: "quantized_weights"
 
 # -----------------------------------------------
-# 核心调优策略（仅无 AQT 时使用固定回退层）
+# 核心调优策略 (Tuning Strategy)
 # -----------------------------------------------
 strategy_initial_fallback_layers:
   - 'lm_head'
 
+tuning_strategy:
+  initial_layer_configs:
+    # 示例:
+    # - regex: ".*mlp\\.experts.*"
+    #   config: "w8a8_dynamic"
+    # - regex: ".*"
+    #   config: "w4a8_dynamic"
+    []
+
+  upgrade_schemes:
+    # 示例:
+    # - regex: ".*mlp\\.experts.*"
+    #   path: ["w8a8_dynamic", "float"]
+    # - regex: ".*"
+    #   path: ["w4a8_dynamic", "w8a8_default", "w8a8_dynamic", "float"]
+    []
+
 # -----------------------------------------------
 # 评估配置
 # -----------------------------------------------
-evaluation_tolerance_ratio: 1.0
+evaluation_tolerance_ratio: 0.01
 disable_qwen_thinking: false
 
 evaluation_datasets:
@@ -27,20 +46,21 @@ evaluation_datasets:
     config_name: "aime2024_gen_0_shot_chat_prompt"
     mode: "all"
     target_accuracy: 90.0
-    tolerance_ratio: 6.67
+    tolerance_ratio: 0.01
     metric_keys:
       - "aime2024_accuracy"
   aime2025:
     config_name: "aime2025_gen"
     mode: "all"
     target_accuracy: 70.0
-    tolerance_ratio: 3.34
+    tolerance_ratio: 0.01
     metric_keys:
       - "aime2025_accuracy"
   gpqa:
     config_name: "gpqa_gen_0_shot_cot_chat_prompt"
     mode: "all"
     target_accuracy: 61.62
+    tolerance_ratio: 0.01
 
 
 aisbench_timeout: 7200
@@ -50,12 +70,12 @@ aisbench_batch_size: 128
 aisbench_max_out_len: 32768
 aisbench_pred_postprocessor: "extract_non_reasoning_content"
 aisbench_generation_kwargs:
-  temperature: 0.5
-  top_k: 10
+  temperature: 0.6
+  top_k: 20
   top_p: 0.95
   seed: null
   repetition_penalty: 1.03
-aisbench_log_dir: "workspace/aisbench_logs"
+aisbench_log_dir: "/opt/wyy/code/EquiQuant/aisbench_logs"
 aisbench_default_metric_keys:
   - "final_accuracy"
   - "accuracy"
@@ -72,7 +92,7 @@ vllm_env_vars:
   HCCL_OP_RETRY_ENABLE: "L0:0, L1:0, L2:0"
   HCCL_BUFFSIZE: 1024
   # TODO: 根据实际情况修改用的卡号
-  ASCEND_RT_VISIBLE_DEVICES: "0,1"
+  ASCEND_RT_VISIBLE_DEVICES: "4,5"
   OMP_PROC_BIND: false
   ATB_LLM_HCCL_ENABLE: 1
   ATB_LLM_COMM_BACKEND: "lccl"
@@ -107,22 +127,46 @@ vllm_args:
 # Automatic Quantization Tool (AQT)
 # -----------------------------------------------
 aqt_enabled: true
-aqt_results_dir: "workspace/aqt_results"
+aqt_results_dir: "/opt/wyy/code/EquiQuant/aqt_results"
 aqt_omp_num_threads: 32
 # TODO: 根据实际情况修改用的卡号
-aqt_ascend_visible_devices: "0"
+aqt_ascend_visible_devices: "4"
 # 校准集
-aqt_quant_data_path: "/home/f50049642/calib_data.txt"     # 必填：校准集路径
+aqt_quant_data_path: "/opt/cxtfile/wyy/datasets/qwen3_cot_vlm_text/index_dual_field.jsonl"     # 必填：校准集路径；双字段(text+inputs_pretokenized)，MO 与 msmodelslim 两条链路共用
 aqt_quant_samples_num: 32
 aqt_quant_context_length: 2048
-# 敏感度指标
-aqt_sensitivity_metrics: ["mse", "cosine", "relative_l2", "kl_div"]
-# 回退预算
-aqt_initial_budget_mb: 0
-aqt_budget_step_mb: 200
-aqt_budget_step_down_mb: 100
-aqt_min_budget_mb: 0
-aqt_max_budget_mb: 2000
+# 敏感度分析方法: "mse" (EquiQuant 原生零阶方法) 或 "aumann_shapley" (Model Optimizer 路径积分方法)
+aqt_sensitivity_method: "mse"
+# 敏感度指标 (仅 mse 方法使用: mse, cosine, relative_l2, kl_div 之一)
+aqt_sensitivity_metric: "mse"
+
+# --- Model Optimizer 配置 (仅 aumann_shapley 方法使用) ---
+# 敏感度分析方法 (aumann_shapley 或 gradient)
+aqt_mo_method: "aumann_shapley"
+# NPU 卡型号: 用于自动选择搜索空间 (A2/A3/A5/A6)
+# 留空则使用 aqt_mo_search_space 手动指定
+aqt_mo_npu_type: "A2"
+# 搜索空间: 逗号分隔的量化格式列表
+# 可选: int8, int8_per_token, int4_int8_per_token, mxfp8
+#   - int4_int8_per_token: 权重 INT4 (minmax) + 激活 INT8 per-token (W4A8, 与 EQ 的 w4a8_dynamic 对齐)
+# 留空则按 npu_type 自动选择:
+#   A2/A3 (910B/910C): int8,int8_per_token,int4_int8_per_token
+#   A5/A6 (950 系列):  int8,int8_per_token,int4_int8_per_token,mxfp8
+# aqt_mo_search_space: "int8,int8_per_token,int4_int8_per_token"
+# 有效比特约束 (ILP/LP 求解的位宽预算)
+aqt_mo_effective_bits: 6.0
+# effective_bits 增量步长 (方案B: 精度不达标时每次迭代增加的比特预算)
+aqt_mo_effective_bits_step: 0.5
+# effective_bits 最大值 (防止无限增长)
+aqt_mo_effective_bits_max: 16.0
+# 路径节点数 (仅 aumann_shapley, 更多点→更精确但更慢)
+aqt_mo_num_path_nodes: 2
+# 批大小
+aqt_mo_batch_size: 1
+# 设备 (npu 或 cpu)
+aqt_mo_device: "npu"
+# 可见设备 (默认与 aqt_ascend_visible_devices 相同)
+# aqt_mo_visible_devices: "4"
 
 # -----------------------------------------------
 # 量化器配置
@@ -139,7 +183,7 @@ aqt_max_budget_mb: 2000
 # quantization_modifier: "PTQ"
 quantization_tool: "msmodelslim"
 # TODO: 根据实际情况修改用的卡号
-quantization_visible_devices: "1"
+quantization_visible_devices: "5"
 quantization_model_type: "Qwen3-30B"
 quantization_device: "npu"
 quantization_trust_remote_code: true
@@ -158,19 +202,31 @@ quantization_template_config:
         kv_cache: false
 
     qconfigs:
-      default_w8a8_dynamic:
+      w8a8_default:
         act:
-          scope: "per_token"      # 激活值量化范围: per_token 或 per_tensor
-          dtype: "int8"           # 数据类型: int8
-          symmetric: true         # 是否对称量化
-          method: "minmax"        # 量化方法: minmax
+          scope: "per_tensor"
+          dtype: "int8"
+          symmetric: true
+          method: "minmax"
         weight:
-          scope: "per_channel"    # 权重量化范围: per_channel 或 per_group
-          dtype: "int8"           # 数据类型: int8
-          symmetric: true         # 是否对称量化
-          method: "minmax"        # 量化方法: minmax, ssz
+          scope: "per_channel"
+          dtype: "int8"
+          symmetric: true
+          method: "minmax"
 
-      default_w4a8_dynamic_perchannel:
+      w8a8_dynamic:
+        act:
+          scope: "per_token"
+          dtype: "int8"
+          symmetric: true
+          method: "minmax"
+        weight:
+          scope: "per_channel"
+          dtype: "int8"
+          symmetric: true
+          method: "minmax"
+
+      w4a8_dynamic:
         act:
           scope: "per_token"
           dtype: "int8"
@@ -181,6 +237,20 @@ quantization_template_config:
           dtype: "int4"
           symmetric: true
           method: "ssz"
+          ext:
+            group_size: 64
+
+      w8a8_mxfp8:
+        act:
+          scope: "per_block"
+          dtype: "mxfp8"
+          symmetric: true
+          method: "minmax"
+        weight:
+          scope: "per_block"
+          dtype: "mxfp8"
+          symmetric: true
+          method: "minmax"
 
     process:
       # TODO： 选择性开启 quarot
@@ -194,9 +264,13 @@ quantization_template_config:
       - type: "group"
         configs:
           - type: "linear_quant"
-            qconfig_ref: "default_w4a8_dynamic_perchannel"
+            qconfig_ref: "w4a8_dynamic"
           - type: "linear_quant"
-            qconfig_ref: "default_w8a8_dynamic"
+            qconfig_ref: "w8a8_dynamic"
+          - type: "linear_quant"
+            qconfig_ref: "w8a8_default"
+          - type: "linear_quant"
+            qconfig_ref: "w8a8_mxfp8"
 
     save:
       - type: "ascendv1_saver"

@@ -1,60 +1,101 @@
-base_model_path: "/home/weight/Qwen3.5-35B-A3B"
+##############  关联路径均为挂在进容器后的路径，非宿主机路径
+base_model_path: "/tmp/models/Qwen3.5-35B-A3B"
 is_mm: true
 is_deepseek_v32: false
 
 # -----------------------------------------------
 # 工作区 (运行时文件)
+# 2026-12-04: 一次任务的全部产物都在 workspace_base_dir 下（相对路径按启动 main.py 的目录解析）：
+#   logs/equiquant_run.log        主日志
+#   aqt_results/                  敏感度分数、层配置
+#   current_run/                  本轮量化权重、量化日志、vllm_server.log、aisbench_results
+#   best_weights/                 达标权重归档
+#   aisbench_logs/                ais_bench 命令行输出日志
+#   aisbench_outputs/<时间戳>/     ais_bench 评测结果
+#   runtime/、tmp/                vLLM-Ascend、ais_bench 的运行时文件
+# 下面的 *_dir 若写相对路径，均按 workspace_base_dir 解析；也可用环境变量 EQ_WORKSPACE_BASE_DIR 覆盖根目录。
 # -----------------------------------------------
-workspace_base_dir: "workspace"
+workspace_base_dir: "/opt/wyy/base_workspace"
 workspace_current_run_dir: "current_run"
 workspace_best_weights_dir: "best_weights"
 workspace_quant_weights_dir: "quantized_weights"
 
 # -----------------------------------------------
-# 核心调优策略（仅无 AQT 时使用固定回退层）
+# 核心调优策略 (Tuning Strategy)
 # -----------------------------------------------
 strategy_initial_fallback_layers:
   - 'lm_head'
 
+tuning_strategy:
+  initial_layer_configs:
+    # 示例:
+    # - regex: ".*mlp\\.experts.*"
+    #   config: "w8a8_dynamic"
+    # - regex: ".*"
+    #   config: "w4a8_dynamic"
+    []
+
+  upgrade_schemes:
+    # 示例:
+    # - regex: ".*mlp\\.experts.*"
+    #   path: ["w8a8_dynamic", "float"]
+    # - regex: ".*"
+    #   path: ["w4a8_dynamic", "w8a8_default", "w8a8_dynamic", "float"]
+    []
+
 # -----------------------------------------------
 # 评估配置
 # -----------------------------------------------
-evaluation_tolerance_ratio: 1.0
+evaluation_tolerance_ratio: 0.01
 disable_qwen_thinking: false
 
 evaluation_datasets:
   aime2024:
     config_name: "aime2024_gen_0_shot_chat_prompt"
     mode: "all"
-    target_accuracy: 83.33
-    tolerance_ratio: 6.67
+    target_accuracy: 90.0
+    tolerance_ratio: 0.04
     metric_keys:
       - "aime2024_accuracy"
-  aime2025:
-    config_name: "aime2025_gen"
-    mode: "all"
-    target_accuracy: 80.0
-    tolerance_ratio: 3.34
-    metric_keys:
-      - "aime2025_accuracy"
+#  aime2025:
+#    config_name: "aime2025_gen"
+#    mode: "all"
+#    target_accuracy: 60.0
+#    tolerance_ratio: 0.04
+#    metric_keys:
+#      - "aime2025_accuracy"
   gpqa:
     config_name: "gpqa_gen_0_shot_cot_chat_prompt"
     mode: "all"
     target_accuracy: 82.83
+    tolerance_ratio: 0.01
+    metric_keys:
+      - "gpqa_accuracy"
+# todo
+# 轮次迭代循环条件更改
 
 aisbench_timeout: 7200
 aisbench_request_rate: 0
 aisbench_retry: 2
-aisbench_batch_size: 64
-aisbench_max_out_len: 32768
+#aisbench_batch_size: 调测轨迹：32 -> 24 -> 16
+aisbench_batch_size: 32
+# # AISBench 生成上限
+#aisbench_max_out_len: 12288  # vLLM max-model-len=16384，留 4096 给 prompt+chat_template，避免 prompt+max_tokens 超限致 400
+#aisbench_max_out_len: 32768  # 通用档
+aisbench_max_out_len: 81920   # 留 4096 给 prompt+chat_template，避免 prompt+max_tokens 超限致 400. # 2026-11-27: AIME(数学竞赛)按魔搭官方最佳实践升到 81920 (原值: 32768)
 aisbench_pred_postprocessor: "extract_non_reasoning_content"
 aisbench_generation_kwargs:
-  temperature: 0.5
-  top_k: 10
+  temperature: 1.0
+  top_k: 20
   top_p: 0.95
-  seed: null
-  repetition_penalty: 1.03
-aisbench_log_dir: "workspace/aisbench_logs"
+  min_p: 0.0
+  presence_penalty: 1.5
+  seed: 42
+  repetition_penalty: 1.0
+# 2026-12-04: 工作区下的目录统一按 workspace_base_dir 解析。相对路径 = workspace_base_dir 下的子目录，
+#  也可以写绝对路径（原样使用）。可用环境变量覆盖：EQ_AISBENCH_LOG_DIR、EQ_AISBENCH_WORK_DIR。
+aisbench_log_dir: "aisbench_logs"            # ais_bench 命令行输出日志（{数据集}_trial{轮次}.log）
+aisbench_work_dir: "aisbench_outputs"        # ais_bench 评测结果（predictions/results/summary），每次评测一个时间戳子目录
 aisbench_default_metric_keys:
   - "final_accuracy"
   - "accuracy"
@@ -71,7 +112,15 @@ vllm_env_vars:
   HCCL_OP_RETRY_ENABLE: "L0:0, L1:0, L2:0"
   HCCL_BUFFSIZE: 1024
   # TODO: 根据实际情况修改用的卡号
-  ASCEND_RT_VISIBLE_DEVICES: "0,1"
+  #  CANN 运行时的通用可见卡控制变量
+  # 2026-11-27: 卡 3/5/6/7 被其他用户的 vLLM(TP4) 占用，vLLM 由 "2,3" 改到空闲的 "0,1"
+  #  （量化进程退出后引擎会等待 30s 回收 HBM，分时复用同一对卡）。
+  #  原值: "2,3"
+  # 2026-12-01: 节点 177.31.28.1(rack08os8) 启动前实测空闲卡 2/3/4（卡 0 有他人 vLLM），保持 "2,3"。
+  # 2026-12-02: 节点 01:47 重启后 2/3 空闲、卡 6 起了其他用户的 vLLM，量化 / vLLM 仍用 "2,3"（09:18 一度改为 "6,7"）。
+  # 2026-12-02 中午: 卡 0-3 被他人 TP4 评测、卡 6/7 被他人 vLLM TP2 占用，量化 / vLLM 改用空闲的卡 4/5（原值: "2,3"）。
+  # npu id
+  ASCEND_RT_VISIBLE_DEVICES: "4,5,6,7"
   OMP_PROC_BIND: false
   ATB_LLM_HCCL_ENABLE: 1
   ATB_LLM_COMM_BACKEND: "lccl"
@@ -84,46 +133,92 @@ vllm_env_vars:
   VLLM_INDUCTOR_NO_FALLBACK: 0
   MIES_USE_MB_SWAPPER: 1
 vllm_args:
+#  enforce-eager: true
   trust-remote-code: true
   tensor-parallel-size: 2
   data-parallel-size: 1
   enable-expert-parallel: true
   async-scheduling: true
   enable-prefix-caching: false
-  max-num-seqs: 64
-  allowed-local-media-path: "/"
-  max-model-len: 40960
+  # 并发请求数：大了占显存，小了评测慢
+#  max-num-seqs: 调测轨迹：32 -> 24 -> 16
+  max-num-seqs: 32
+  # vLLM 上下文窗口
+  # prompt + max_out_len ≤ max_model_len
+#  max-model-len: 34816
+  max-model-len: 86016
+  # max-num-batched-tokens调测轨迹: 16384 -> 8192 -> 4096
   max-num-batched-tokens: 16384
-  gpu-memory-utilization: 0.55
+  gpu-memory-utilization: 0.8
   additional-config:
-    ascend_scheduler_config:
-      enabled: false
     enable_cpu_binding: true
-    multistream_overlap_shared_expert: true
   compilation-config:
     cudagraph_mode: "FULL_DECODE_ONLY"
-    cudagraph_capture_sizes: [1,2,4,8,16,32,64]
+    cudagraph_capture_sizes: [1,2,4,8,16,32,64,128]
 
 # -----------------------------------------------
 # Automatic Quantization Tool (AQT)
 # -----------------------------------------------
 aqt_enabled: true
-aqt_results_dir: "workspace/aqt_results"
+# 2026-12-04: 相对路径按 workspace_base_dir 解析（原来相对启动目录，落在 EquiQuant/workspace 下）。环境变量：EQ_AQT_RESULTS_DIR
+aqt_results_dir: "aqt_results"
 aqt_omp_num_threads: 32
 # TODO: 根据实际情况修改用的卡号
-aqt_ascend_visible_devices: "0"
+# MO 敏感度分析需多卡加载 Qwen3-30B-A3B (bf16 ≈ 60GB)等 避免 OOM
+# 2026-12-01: 节点 177.31.28.1 卡 5 被其他用户占用，改回空闲的 "2,3"（原值: "4,5"）。
+#  该键只用于 launch 子进程的环境变量，以及 aqt_mo_visible_devices 缺省时的回退值。
+# 2026-12-02: 与 vLLM / 量化用同一对卡，仍为 "2,3"（09:18 一度改为 "6,7"，卡 6 已被其他用户占用）。
+# 2026-12-02 中午: 与 vLLM / 量化同一对卡，改用空闲的卡 4/5（原值: "2,3"；卡 0-3、6/7 均被其他用户占用）。
+# npu id
+aqt_ascend_visible_devices: "4,5,6,7"
 # 校准集
-aqt_quant_data_path: "/home/f50049642/calib_data.txt"     # 必填：校准集路径
+aqt_quant_data_path: "/opt/wyy/datasets/qwen3_cot_vlm_text/index_dual_field.jsonl"     # 必填：校准集路径；双字段(text+inputs_pretokenized)，MO 与 msmodelslim 两条链路共用
 aqt_quant_samples_num: 32
 aqt_quant_context_length: 2048
-# 敏感度指标
-aqt_sensitivity_metrics: ["mse", "cosine", "relative_l2", "kl_div"]
-# 回退预算
-aqt_initial_budget_mb: 0
-aqt_budget_step_mb: 200
-aqt_budget_step_down_mb: 100
-aqt_min_budget_mb: 0
-aqt_max_budget_mb: 2500
+# 敏感度分析方法: "mse" (EquiQuant 原生零阶方法) 或 "aumann_shapley" (Model Optimizer 路径积分方法)
+aqt_sensitivity_method: "aumann_shapley"
+# 敏感度指标 (仅 mse 方法使用: mse, cosine, relative_l2, kl_div 之一)
+aqt_sensitivity_metric: "mse"
+
+# --- Model Optimizer 配置 (仅 aumann_shapley 方法使用) ---
+# 敏感度分析方法 (aumann_shapley 或 gradient)
+aqt_mo_method: "aumann_shapley"
+# NPU 卡型号: 用于自动选择搜索空间 (A2/A3/A5/A6)
+# 留空则使用 aqt_mo_search_space 手动指定
+aqt_mo_npu_type: "A5"
+# 搜索空间: 逗号分隔的量化格式列表
+# 可选: int8, int8_per_token, int4_int8_per_token, mxfp8, mxfp4
+#   - int4_int8_per_token: 权重 INT4 (minmax) + 激活 INT8 per-token (W4A8, 与 EQ 的 w4a8_dynamic 对齐)
+#   - mxfp4: 权重+激活 MXFP4 (仅 A5/A6/950 系列, EQ 档名 w4a4_mxfp4)
+# 留空则按 npu_type 自动选择:
+#   A2/A3 (910B/910C): int8,int8_per_token,int4_int8_per_token
+#   A5/A6 (950 系列):  mxfp4,mxfp8 (仅 MXFP 类型量化)
+# aqt_mo_search_space: "int8,int8_per_token,int4_int8_per_token"
+# 有效比特约束 (ILP/LP 求解的位宽预算)
+# 2026-11-27: 夜间接手期间因 EQ 自身的两个 bug 重启过 main.py（见 _patches/night_run_report_20261127.md）。
+#  该值只在启动时读一次、只存在内存里，而磁盘上的 layer_configs.json 是 6.5-bit 的求解结果，
+#  所以设为 6.5，让重启后的第一次重求解从 7.0 开始（原值: 6.0）。
+aqt_mo_effective_bits: 4.0
+# effective_bits 增量步长 (方案B: 精度不达标时每次迭代增加的比特预算)
+aqt_mo_effective_bits_step: 0.5
+# effective_bits 最大值 (防止无限增长)
+aqt_mo_effective_bits_max: 15.0
+# 路径节点数 (仅 aumann_shapley, 更多点→更精确但更慢)
+aqt_mo_num_path_nodes: 2
+# score 估计步数 (仅 aumann_shapley)
+# 每步需 8 forward + 6 backward (3格式×2节点 + ref + corner)，30B模型单步约11分钟。
+# score 是跨样本累积的 KL 散度归因，8-16 步足够收敛。
+# 设为 0 或留空则使用全部校准样本 (=num_calib_steps)。
+aqt_mo_num_score_steps: 8
+# 批大小
+aqt_mo_batch_size: 1
+# 设备 (npu 或 cpu)
+aqt_mo_device: "npu"
+# 可见设备 (默认与 aqt_ascend_visible_devices 相同)
+# 多卡模式：57GB 模型单卡 OOM，必须双卡。多卡 backward 的 EE1017 通过
+# ASCEND_LAUNCH_BLOCKING=1（代码中自动设置）强制同步执行解决。
+# npu id
+aqt_mo_visible_devices: "4"
 
 # -----------------------------------------------
 # 量化器配置
@@ -140,38 +235,46 @@ aqt_max_budget_mb: 2500
 # quantization_modifier: "PTQ"
 quantization_tool: "msmodelslim"
 # TODO: 根据实际情况修改用的卡号
-quantization_visible_devices: "1"
+# 2026-12-02 更正: 原"msmodelslim 26.1.0 双卡 DP_LAYER_WISE 调不通，暂回退单卡模式（不再传 --device_id）"的说明已过时:
+#  quantizer.py L470-478 在本键为两张卡时传 --device_id 0 1，msmodelslim 走双卡 DP_LAYER_WISE（容器内 26.2.0）;
+#  12-02 09:33 的 HCCL 报错（EI0004，/etc/hccl_rootinfo.json）就发生在该量化子进程的 all_gather_object 初始化处，已通过重建容器去掉该挂载解决。
+# 2026-12-01: 节点 177.31.28.1 卡 2/3 空闲，当时为 "2,3"
+# 2026-12-02: 节点 01:47 重启后 2/3 空闲，当时仍为 "2,3"（09:18 一度改为 "6,7"）
+# 2026-12-02 中午: 卡 0-3 / 6/7 被其他用户占用，改用空闲的卡 4/5（原值: "2,3"）
+# npu id
+quantization_visible_devices: "4,5,6,7"
 quantization_model_type: "Qwen3.5-35B-A3B"
 quantization_device: "npu"
 quantization_trust_remote_code: true
 
 # Modelslim YAML 配置模板
 quantization_template_config:
+  # 基准量化位数（默认生成路径用，实际每个 qconfig 里的 dtype 才生效）
   w_bit: 4  # 权重量化位数
   a_bit: 8  # 激活量化位数
 
   v1:
     metadata:
-      config_id: qwen3.5-moe-w4a8-v1
+      config_id: qwen3-moe-w4a8-v1
       score: 90
       label:
         is_sparse: false
         kv_cache: false
 
     qconfigs:
-      default_w8a8_dynamic:
+      w8a8_default:
         act:
-          scope: "per_token"      # 激活值量化范围: per_token 或 per_tensor
-          dtype: "int8"           # 数据类型: int8
-          symmetric: true         # 是否对称量化
-          method: "minmax"        # 量化方法: minmax
+          scope: "per_tensor"
+          dtype: "int8"
+          symmetric: true
+          method: "minmax"
         weight:
-          scope: "per_channel"    # 权重量化范围: per_channel 或 per_group
-          dtype: "int8"           # 数据类型: int8
-          symmetric: true         # 是否对称量化
-          method: "minmax"        # 量化方法: minmax, ssz
+          scope: "per_channel"
+          dtype: "int8"
+          symmetric: true
+          method: "minmax"
 
-      default_w4a8_dynamic_perchannel:
+      w8a8_dynamic:
         act:
           scope: "per_token"
           dtype: "int8"
@@ -179,9 +282,63 @@ quantization_template_config:
           method: "minmax"
         weight:
           scope: "per_channel"
+          dtype: "int8"
+          symmetric: true
+          method: "minmax"
+
+      w4a8_dynamic:
+        act:
+          scope: "per_token"
+          dtype: "int8"
+          symmetric: true
+          method: "minmax"
+        weight:
+          # msmodelslim W4A8 IR 硬编码 per-channel + ssz，saver (ascendv1.py
+          # on_w4a8_dynamic) 不写 group_size 到 description（始终为 0）。
+          # vLLM-Ascend w4a8 Linear 路径已支持 per-channel (group_size=0)：
+          # get_pergroup_param/process_weights_after_loading/apply 三处均按
+          # is_per_channel_weight 分支处理（参照 MoE 路径与 w8a16 per-channel 范式）。
+          # ext.group_size=64 与官方 qwen3-30b-w4a8-v1.yaml 保持一致，
+          # 但 msmodelslim ssz 量化器不读此字段（仅文档对齐）。
+          scope: "per_channel"
           dtype: "int4"
           symmetric: true
           method: "ssz"
+          ext:
+            group_size: 64
+
+      w8a8_mxfp8:
+        act:
+          # msmodelslim 的 AutoActQuantizer 不支持 (per_tensor, mxfp8) 组合，
+          # 支持的 mxfp8 act scope 只有 per_channel / per_block。
+          # MX (OCP) 格式原生为 per-block 块量化，per_block 语义最贴近。
+          scope: "per_block"
+          dtype: "mxfp8"
+          symmetric: true
+          method: "minmax"
+        weight:
+          # msmodelslim 的 AutoWeightQuantizer 对 mxfp8 只支持 per_block scope，
+          # 不支持 per_channel。权重和激活都用 per_block 才能通过校验。
+          scope: "per_block"
+          dtype: "mxfp8"
+          symmetric: true
+          method: "minmax"
+
+      # A5/A6 (950 系列) 专用：权重+激活 MXFP4 (W4A4)
+      # 对齐 MO 侧 MXFP4_DEFAULT_CFG preset / EQ 档名 w4a4_mxfp4。
+      # 写法对齐 msmodelslim-26.2.0 GLM-5 系列 w4a4_mxfp4 practice
+      # (权4act4, per_block, minmax)；仅 Ascend 950PR/DT + vLLM-Ascend 验证。
+      w4a4_mxfp4:
+        act:
+          scope: "per_block"
+          dtype: "mxfp4"
+          symmetric: true
+          method: "minmax"
+        weight:
+          scope: "per_block"
+          dtype: "mxfp4"
+          symmetric: true
+          method: "minmax"
 
     process:
       # TODO： 选择性开启 quarot
@@ -190,15 +347,20 @@ quantization_template_config:
         enable_subgraph_type:
           - 'norm-linear'
           - 'ov'
-          - 'up-down'
         include:
           - "*"
       - type: "group"
         configs:
           - type: "linear_quant"
-            qconfig_ref: "default_w4a8_dynamic_perchannel"
+            qconfig_ref: "w4a8_dynamic"
           - type: "linear_quant"
-            qconfig_ref: "default_w8a8_dynamic"
+            qconfig_ref: "w8a8_dynamic"
+          - type: "linear_quant"
+            qconfig_ref: "w8a8_default"
+          - type: "linear_quant"
+            qconfig_ref: "w8a8_mxfp8"
+          - type: "linear_quant"
+            qconfig_ref: "w4a4_mxfp4"
 
     save:
       - type: "ascendv1_saver"

@@ -149,3 +149,6 @@ def get_subset_layer_names(
                 subset_name.replace(layer_type, subset_layer)
                 for subset_layer in mapping
             ]
+    # 非模型层（lm_head / embed_tokens / model.norm 等）不匹配任何分组，
+    # 返回空列表而非 None，避免上层 `for x in subset_names` 触发 TypeError。
+    return []

@@ -8,10 +8,17 @@ import modelopt.torch.opt as mto
 
 from ..aqt.utils.common import seed_everything
 from ..utils.global_args import GlobalConfig
+from ..utils.logger import logger
 
 SEED = 42
 seed_everything(SEED)
 mto.enable_huggingface_checkpointing()
+
+# 注意：此类为旧版独立运行模式，已不再从 main.py 入口调用。
+# Model Optimizer 的 Aumann-Shapley 敏感度分析现已集成到 EquiQuant 端到端流程中，
+# 通过配置 aqt_sensitivity_method: "aumann_shapley" 在 Step 0 中接入。
+# 保留此类供独立测试/调试使用。
+
 
 class ModelOptimizerQuantizer():
     def __init__(self, config: GlobalConfig):
@@ -30,11 +37,7 @@ class ModelOptimizerQuantizer():
         QUANT_CFG = {
             "int8": mtq.INT8_DEFAULT_CFG,
             "int8_sq": mtq.INT8_SMOOTHQUANT_CFG,
-            "fp8": mtq.FP8_DEFAULT_CFG,
             "int4_awq": mtq.INT4_AWQ_CFG,
-            "nvfp4": mtq.NVFP4_DEFAULT_CFG,
-            "nvfp4_awq": mtq.NVFP4_AWQ_LITE_CFG,
-            "w4a8_awq": mtq.W4A8_AWQ_BETA_CFG,
         }
 
         model, tokenizer = self._set_up_model_and_tokenizer(self.model_path)
