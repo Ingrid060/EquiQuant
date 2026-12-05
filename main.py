@@ -1,6 +1,6 @@
 def _bootstrap_workspace():
     """
-    2先确定工作区根目录（config.yaml 的 workspace_base_dir）并写入环境变量
+    先确定工作区根目录（config.yaml 的 workspace_base_dir）并写入环境变量
     EQ_WORKSPACE_BASE_DIR，再导入其余模块。
     必须放在最前面：logger 在被导入时就创建主日志文件，所有子进程也依赖这个环境变量。
     这里只导入 src.utils.paths，它不会触发 logger 的导入。
