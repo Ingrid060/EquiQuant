@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-工作区路径解析（2026-12-04）
+工作区路径解析
 
 目标：一次任务的全部产物（日志、敏感度结果、评测输出、运行时文件）都落在
 config.yaml 的 workspace_base_dir 下，不再散落在 main.py 所在的 EquiQuant 目录里。

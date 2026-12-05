@@ -96,7 +96,7 @@ class VllmServer:
             model_path (str): (动态) 量化后模型的路径。
             server_config (dict): 来自 config.yaml['vllm_server'] 的配置。
             log_file_path (str): (动态) 本次运行的 vllm 日志文件路径。
-            cwd (str): vLLM 子进程的工作目录（2026-12-04 新增，通常为 workspace_base_dir）。
+            cwd (str): vLLM 子进程的工作目录（新增，通常为 workspace_base_dir）。
                 vLLM-Ascend 会把 runtime/ 建在工作目录下；传 None 时沿用当前工作目录（原来的行为）。
         """
         self.config = server_config
@@ -115,7 +115,7 @@ class VllmServer:
 
         # 初始化异步进程管理器
         self.process = AsyncProcess(self.cmd, self.log_file, cwd=cwd)
-        # 2026-12-04: vLLM-Ascend 按工作目录创建 runtime/，子进程工作目录指到 workspace_base_dir 下
+        # vLLM-Ascend 按工作目录创建 runtime/，子进程工作目录指到 workspace_base_dir 下
         if self.process.cwd:
             logger.info(f"VLLM working directory: {self.process.cwd}")
         logger.debug(f"VLLM command constructed: {self.cmd}")

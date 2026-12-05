@@ -349,7 +349,7 @@ class AisBencher:
         if extra_str:
             cmd = f"{cmd} {extra_str}"
 
-        # 2026-12-04: 评测结果目录显式指到 workspace_base_dir 下（aisbench_work_dir）。
+        # 评测结果目录显式指到 workspace_base_dir 下（aisbench_work_dir）。
         # 不传时 ais_bench 用相对启动目录的 outputs/default。extra_args 里已经写了 -w/--work-dir 时不重复传。
         work_dir = self.ais_config.get("work_dir")
         if work_dir and not re.search(r"(^|\s)(-w|--work-dir)(\s|=|$)", extra_str):
@@ -397,7 +397,7 @@ class AisBencher:
             output_path = match.group(1).strip()
             # 如果是相对路径，需要基于命令执行的工作目录解析
             if not os.path.isabs(output_path):
-                # 依次尝试子进程的工作目录（2026-12-04）和当前工作目录
+                # 依次尝试子进程的工作目录（新）和当前工作目录
                 candidates = []
                 if self.child_cwd:
                     candidates.append(self.child_cwd)

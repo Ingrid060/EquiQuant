@@ -65,7 +65,7 @@ def setup_logger(
     return logger
 
 
-# 2026-12-04: 主日志默认落在 workspace_base_dir 下（由 main.py 启动时写入的环境变量提供）；
+# 主日志默认落在 workspace_base_dir 下（由 main.py 启动时写入的环境变量提供）；
 # 环境变量都取不到时，仍用原来的 workspace/equiquant_run.log。详见 paths.default_main_log_file。
 def _default_log_file():
     from .paths import default_main_log_file

@@ -51,7 +51,7 @@ class AutomaticQuantizationTool:
             )
         logger.info(f"AQT sensitivity method: {self.sensitivity_method}")
 
-        # 2026-12-04: 先取环境变量 EQ_AQT_RESULTS_DIR，再取配置里的 results_dir（GlobalConfig 已解析成绝对路径），
+        # 先取环境变量 EQ_AQT_RESULTS_DIR，再取配置里的 results_dir（GlobalConfig 已解析成绝对路径），
         # 最后按工作区根目录下的 aqt_results。
         self.results_root = resolve_workspace_dir(
             self.config.get("results_dir"),

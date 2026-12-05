@@ -59,7 +59,7 @@ class GlobalConfig:
             raise ValueError("`base_model_path` must be provided in config/config.yaml")
         normalized["base_model_path"] = base_model_path
 
-        # 2026-12-04: 工作区下的全部目录统一在这里解析成绝对路径（环境变量 -> config.yaml -> 默认值），
+        # 工作区下的全部目录统一在这里解析成绝对路径（环境变量 -> config.yaml -> 默认值），
         # 详见 utils/paths.py。aisbench_log_dir / aqt_results_dir 写相对路径时按 workspace_base_dir 解析
         # （原来按启动 main.py 的目录解析，会散落在 EquiQuant 目录下）。
         workspace_base_dir = resolve_workspace_base_dir(cfg.get("workspace_base_dir"))

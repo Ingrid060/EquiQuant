@@ -5,7 +5,7 @@ is_deepseek_v32: false
 
 # -----------------------------------------------
 # 工作区 (运行时文件)
-# 2026-12-04: 一次任务的全部产物都在 workspace_base_dir 下（相对路径按启动 main.py 的目录解析）：
+# 一次任务的全部产物都在 workspace_base_dir 下（相对路径按启动 main.py 的目录解析）：
 #   logs/equiquant_run.log        主日志
 #   aqt_results/                  敏感度分数、层配置
 #   current_run/                  本轮量化权重、量化日志、vllm_server.log、aisbench_results
@@ -92,7 +92,7 @@ aisbench_generation_kwargs:
   presence_penalty: 1.5
   seed: 42
   repetition_penalty: 1.0
-# 2026-12-04: 工作区下的目录统一按 workspace_base_dir 解析。相对路径 = workspace_base_dir 下的子目录，
+# 工作区下的目录统一按 workspace_base_dir 解析。相对路径 = workspace_base_dir 下的子目录，
 #  也可以写绝对路径（原样使用）。可用环境变量覆盖：EQ_AISBENCH_LOG_DIR、EQ_AISBENCH_WORK_DIR。
 aisbench_log_dir: "aisbench_logs"            # ais_bench 命令行输出日志（{数据集}_trial{轮次}.log）
 aisbench_work_dir: "aisbench_outputs"        # ais_bench 评测结果（predictions/results/summary），每次评测一个时间戳子目录
@@ -160,7 +160,7 @@ vllm_args:
 # Automatic Quantization Tool (AQT)
 # -----------------------------------------------
 aqt_enabled: true
-# 2026-12-04: 相对路径按 workspace_base_dir 解析（原来相对启动目录，落在 EquiQuant/workspace 下）。环境变量：EQ_AQT_RESULTS_DIR
+# 相对路径按 workspace_base_dir 解析（原来相对启动目录，落在 EquiQuant/workspace 下）。环境变量：EQ_AQT_RESULTS_DIR
 aqt_results_dir: "aqt_results"
 aqt_omp_num_threads: 32
 # TODO: 根据实际情况修改用的卡号
