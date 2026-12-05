@@ -77,6 +77,12 @@ class QuantLayerConfigManager:
                     return QuantLayerConfig(weight_bits=8, act_bits=8, group_size=0, act_scope="per_token")
                 elif cfg_name == "w8a8_default":
                     return QuantLayerConfig(weight_bits=8, act_bits=8, group_size=0, act_scope="per_tensor")
+                elif cfg_name == "w8a8_mxfp8":
+                    # A5/A6: 权重+激活 MXFP8
+                    return QuantLayerConfig(weight_bits=8, act_bits=8, group_size=0, act_scope="mxfp8")
+                elif cfg_name == "w4a4_mxfp4":
+                    # A5/A6: 权重+激活 MXFP4 (仅 950 系列)
+                    return QuantLayerConfig(weight_bits=4, act_bits=4, group_size=0, act_scope="mxfp4")
                 elif cfg_name == "float":
                     return QuantLayerConfig(weight_bits=16, act_bits=16, group_size=0, act_scope="per_token")
 
@@ -101,10 +107,15 @@ class QuantLayerConfigManager:
             elif layer_cfg.weight_bits == 8:
                 if layer_cfg.act_scope == "per_token":
                     layers_quant_mapping[layer_name] = "w8a8_dynamic"
+                elif layer_cfg.act_scope == "mxfp8":
+                    layers_quant_mapping[layer_name] = "w8a8_mxfp8"
                 else:
                     layers_quant_mapping[layer_name] = "w8a8_default"
             elif layer_cfg.weight_bits == 4:
-                layers_quant_mapping[layer_name] = "w4a8_dynamic"
+                if layer_cfg.act_scope == "mxfp4":
+                    layers_quant_mapping[layer_name] = "w4a4_mxfp4"
+                else:
+                    layers_quant_mapping[layer_name] = "w4a8_dynamic"
             else:
                 raise NotImplementedError
 
@@ -142,37 +153,75 @@ def _get_re_format(layer_names: List[str]) -> List[str]:
 
 
 def _sort_mapping(mapping: Dict[str, Dict[str, List[str]]]) -> Dict[str, Dict[str, List[str]]]:
+    # 输出必须是输入的规范形（与 dict 插入顺序、进程哈希种子都无关）：
+    # engine.py 的收敛检测按字节比较前后两轮的 hybrid_quant_schema_re.json，
+    # 顺序抖动会让同一份配置看起来不同，检测失效。
     sorted_mapping = {}
-    for outer_key, inner_dict in mapping.items():
-        list_sorted = {k: sorted(v) for k, v in inner_dict.items()}
-        sorted_pairs = sorted(list_sorted.items(), key=lambda x: len(x[1]))
+    for outer_key in sorted(mapping.keys()):
+        list_sorted = {k: sorted(v) for k, v in mapping[outer_key].items()}
+        sorted_pairs = sorted(list_sorted.items(), key=lambda x: (len(x[1]), x[0]))
         sorted_inner = dict(sorted_pairs)
         sorted_mapping[outer_key] = sorted_inner
     return sorted_mapping
 
 
+# 敏感度分析（MO / MSE）使用的层名前缀，与 TRANSFORMER_LAYER_PATTERNS 一致。
+# MO 敏感度分析用 AutoModelForCausalLM 加载纯文本模型，模块名形如 model.layers.N.*
+_ANALYSIS_LAYER_PREFIX = "model.layers"
+# VLM checkpoint（architectures=*ForConditionalGeneration，如 Qwen3.5）落盘权重的文本侧前缀。
+# msmodelslim 的 adapter 按 architectures 加载完整多模态模型，模块名即为此形式。
+_VLM_LAYER_PREFIX = "model.language_model.layers"
+
+
+def _to_analysis_name(name: str) -> str:
+    """把层名归一化到敏感度分析的命名空间（model.layers.*），只用于与模式表匹配。"""
+    return name.replace(_VLM_LAYER_PREFIX, _ANALYSIS_LAYER_PREFIX)
+
+
+def _to_target_name(name: str, is_mm: bool) -> str:
+    """把层名转换成量化器（msmodelslim）侧的命名空间。"""
+    if is_mm:
+        return name.replace(_ANALYSIS_LAYER_PREFIX, _VLM_LAYER_PREFIX)
+    return name
+
+
 def compress_hybrid_quant_schema(cfg: Dict[str, str], is_mm: bool = False) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """把 {层组名: 量化方案} 压缩成 {量化方案: {"include": [...], "exclude": [...]}}。
+
+    输出的 include/exclude 是给 msmodelslim 用的模块名模式，因此命名空间以量化器为准：
+    is_mm=True（VLM checkpoint）时输出 model.language_model.layers.*，否则输出 model.layers.*。
+    匹配模式表则一律在分析侧命名空间（model.layers.*）进行——MO (aumann_shapley) 路径的层名
+    本身不带 language_model 前缀，若先改写再匹配会全部匹配不上并抛 ValueError。
+    """
     mapping = {}
     layer_mapping = get_layer_sensitivity_group_mapping()
     for layer_name, quant_schema in cfg.items():
         subset_names = get_subset_layer_names(layer_name, layer_mapping)
-        for subset_name in subset_names:
+        if not subset_names:
+            # 无 subset 可展开的层，跳过，不进入 schema 压缩：
+            #  - lm_head / embed_tokens / model.norm：_determine_layer_config 的 skips 分支已强制 float；
+            #  - linear_attn.conv1d：不在 skips 里（配置仍取自 layer_configs），但没有任何 include 模式覆盖它，
+            #    msmodelslim 不会处理，保持原精度（实测产物中无 weight_scale）。
+            continue
+        for raw_name in subset_names:
+            subset_name = _to_analysis_name(raw_name)
             for pattern in TRANSFORMER_LAYER_PATTERNS:
-                pattern_ = pattern.replace("model.layers", "model.language_model.layers") if is_mm else pattern
-                if fnmatch.fnmatchcase(subset_name, pattern_):
-                    if pattern_ == "*":
+                if fnmatch.fnmatchcase(subset_name, pattern):
+                    if pattern == "*":
                         continue
+                    pattern_ = _to_target_name(pattern, is_mm)
                     if pattern_ not in mapping:
                         mapping[pattern_] = {}
                     if quant_schema not in mapping[pattern_]:
                         mapping[pattern_][quant_schema] = []
-                    mapping[pattern_][quant_schema].append(subset_name)
+                    mapping[pattern_][quant_schema].append(_to_target_name(subset_name, is_mm))
                     break
             else:
                 raise ValueError(f"Layer {subset_name} not found in any pattern")
 
     mapping = _sort_mapping(mapping)
-    quant_schemas_all = set(cfg.values())
+    # sorted(...)：不能用 set，set 的迭代顺序随进程哈希种子变化，会改变输出 JSON 的键顺序
+    quant_schemas_all = sorted(set(cfg.values()))
 
     output = {k: {"include": [], "exclude": []} for k in quant_schemas_all}
     for pattern, pattern_mapping in mapping.items():

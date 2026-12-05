@@ -59,7 +59,21 @@ EquiQuant 的**唯一用户配置文件**为 `config/config.yaml`。首次使用
   例如：`"/mnt/nfs/weight/Qwen3-32B"`。
 
 - **`workspace_base_dir`**  
-  EquiQuant 的工作区根目录，保存量化配置、临时权重、日志等。
+  EquiQuant 的工作区根目录，保存量化配置、临时权重、日志等。  
+  写相对路径（如 `"workspace"`）时按启动 `main.py` 的目录解析；写绝对路径时原样使用。  
+  启动前导出环境变量 `EQ_WORKSPACE_BASE_DIR` 可以覆盖配置文件中的值。
+
+  一次任务的全部产物都放在这个目录下（2026-12-04 起）：
+
+  | 子目录 | 内容 |
+  |---|---|
+  | `logs/equiquant_run.log` | 主日志 |
+  | `aqt_results/` | 敏感度分数、层配置（`aqt_results_dir`） |
+  | `current_run/` | 本轮量化权重、量化日志、`vllm_server.log`、`aisbench_results/` |
+  | `best_weights/` | 达标权重的归档 |
+  | `aisbench_logs/` | ais_bench 命令行输出日志（`aisbench_log_dir`） |
+  | `aisbench_outputs/<时间戳>/` | ais_bench 的评测结果：predictions、results、summary（`aisbench_work_dir`） |
+  | `runtime/`、`tmp/` | vLLM-Ascend、ais_bench 按各自工作目录创建的运行时文件 |
 
 - **`workspace_current_run_dir`**  
   当前运行使用的子目录名，例如 `"current_run"`，实际路径为  
@@ -76,6 +90,14 @@ EquiQuant 的**唯一用户配置文件**为 `config/config.yaml`。首次使用
 
 - **`workspace_quant_weights_dir`**  
   量化后权重的存放目录名，例如 `"quantized_weights"`。
+
+- **`aqt_results_dir`**  
+  AQT 敏感度分析结果目录，默认 `"aqt_results"`。相对路径按 `workspace_base_dir` 解析，  
+  也可以写绝对路径。可用环境变量 `EQ_AQT_RESULTS_DIR` 覆盖。
+
+> **路径解析规则**：`aisbench_log_dir`、`aisbench_work_dir`、`aqt_results_dir` 以及主日志的解析顺序都是  
+> 环境变量 → 配置文件中的值 → `workspace_base_dir` 下的默认目录。环境变量取到空值或不可用的路径时会告警，  
+> 并退回到配置文件中的值。实现见 `src/utils/paths.py`。
 
 > **建议**：在修改 `workspace_*` 相关字段前，先确认本地磁盘布局与读写权限。
 
@@ -148,7 +170,12 @@ EquiQuant 在每轮评估后，会根据评估结果与敏感层分析，**在�
   - `repetition_penalty`
 
 - **`aisbench_log_dir`**  
-  AISBench 日志输出目录，例如 `"workspace/aisbench_logs"`。
+  AISBench 命令行输出日志目录，例如 `"aisbench_logs"`。  
+  相对路径按 `workspace_base_dir` 解析，也可以写绝对路径。可用环境变量 `EQ_AISBENCH_LOG_DIR` 覆盖。
+
+- **`aisbench_work_dir`**  
+  AISBench 评测结果目录（对应 `ais_bench --work-dir`），默认 `"aisbench_outputs"`，  
+  每次评测在其下新建一个时间戳子目录。可用环境变量 `EQ_AISBENCH_WORK_DIR` 覆盖。
 
 - **`aisbench_default_metric_keys`**  
   当数据集未配置专门的 `metric_keys` 时，默认尝试从日志中解析这些字段：  

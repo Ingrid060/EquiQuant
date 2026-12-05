@@ -327,6 +327,19 @@ class ModelslimQuantizer(BaseQuantizer):
             if is_mm:
                 spec["dataset"] = "calibImages"
                 spec["default_text"] = "Describe the image in detail."
+            else:
+                # LLM 分支：校准数据集与 MO 敏感度分析共用同一份 (aqt_quant_data_path)，
+                # 保证"分析条件与落地条件"对齐，否则 msmodelslim 走默认 mix_calib.jsonl。
+                # 注意数据格式：msmodelslim load_jsonl 按 'inputs_pretokenized' 取正文，
+                # MO get_dataset_samples 探测 'text' 字段，故数据文件需双字段
+                # (用 datasets/convert_calib_dual_field.py 生成 index_dual_field.jsonl)。
+                quant_data_path = self.config.get("quant_data_path")
+                if quant_data_path:
+                    spec["dataset"] = quant_data_path
+                else:
+                    logger.warning(
+                        "aqt_quant_data_path not set, msmodelslim falls back to mix_calib.jsonl"
+                    )
 
             root["spec"] = spec
 
@@ -361,6 +374,37 @@ class ModelslimQuantizer(BaseQuantizer):
         w4a8_dynamic_cfg = hybrid_quant_schema.get("w4a8_dynamic", {"include": [], "exclude": []})
         w8a8_dynamic_cfg = hybrid_quant_schema.get("w8a8_dynamic", {"include": [], "exclude": []})
         w8a8_default_cfg = hybrid_quant_schema.get("w8a8_default", {"include": [], "exclude": []})
+        w8a8_mxfp8_cfg = hybrid_quant_schema.get("w8a8_mxfp8", {"include": [], "exclude": []})
+        # A5/A6 (950 系列): 权重+激活 MXFP4
+        w4a4_mxfp4_cfg = hybrid_quant_schema.get("w4a4_mxfp4", {"include": [], "exclude": []})
+
+        # todo vllm ascend 0.30.0 w4a8只有MoE expert的动态量化，非专家模型，无法跑w4a8量化格式。(0.32.0版本中才加回来且实现变了)
+        # 推理能力中，default量化，只有w8a8 int8 default + linear
+        # 原因：可能缺少对应算子
+        # vllm ascend 版本判断，以及模型类型，来综合决定寻优量化格式列表
+
+        # NPU 算子约束修复：msmodelslim W4A8 IR 硬编码 per-channel (group_size=0)，
+        # vLLM non-MoE Linear per-channel 路径调用 npu_weight_quant_batchmatmul 时
+        # 算子拒绝 int4 + FRACTAL_NZ + antiquantGroupSize=0 组合 (EZ1001)。
+        # MoE expert 走 grouped_matmul_swiglu_quant_v2 自定义算子不受此约束。
+        # 因此把 non-MoE Linear (非 experts) 从 w4a8 降级 w8a8_dynamic (int8 per-channel)。
+        # 详见经验记忆: w4a8-linear-moe-perchannel-asymmetry (fallback 条件)
+        w4a8_include_kept = [p for p in w4a8_dynamic_cfg["include"] if "experts" in p]
+        w4a8_include_demoted = [p for p in w4a8_dynamic_cfg["include"] if "experts" not in p]
+        if w4a8_include_demoted:
+            logger.warning(
+                f"NPU int4 per-channel 算子约束：把 {len(w4a8_include_demoted)} 个 non-MoE Linear "
+                f"模式从 w4a8_dynamic 降级 w8a8_dynamic（experts 保持 w4a8: {len(w4a8_include_kept)} 个模式）"
+            )
+            w4a8_dynamic_cfg = {
+                "include": w4a8_include_kept,
+                "exclude": w4a8_dynamic_cfg["exclude"],
+            }
+            # 降级的模式加入 w8a8_dynamic include，并从其 exclude 中移除避免冲突
+            w8a8_dynamic_cfg = {
+                "include": list(w8a8_dynamic_cfg["include"]) + w4a8_include_demoted,
+                "exclude": [p for p in w8a8_dynamic_cfg["exclude"] if p not in w4a8_include_demoted],
+            }
 
         for process in base["spec"]["process"]:
             if process["type"] == "group":
@@ -373,6 +417,11 @@ class ModelslimQuantizer(BaseQuantizer):
                             config.update(w8a8_dynamic_cfg)
                         elif qc["act"]["scope"] == "per_tensor":
                             config.update(w8a8_default_cfg)
+                    elif qc["weight"]["dtype"] == "mxfp8":
+                        config.update(w8a8_mxfp8_cfg)
+                    elif qc["weight"]["dtype"] == "mxfp4":
+                        # A5/A6 MXFP4（仅 950 系列）：dtype mxfp4 唯一对应 w4a4_mxfp4 档
+                        config.update(w4a4_mxfp4_cfg)
 
         with open(self.output_config_path, "w") as f:
             yaml.dump(base, f, default_flow_style=False, sort_keys=False)
@@ -414,19 +463,48 @@ class ModelslimQuantizer(BaseQuantizer):
                 # pip install transformers==4.57.6 (替换为实际版本)
                 f"export ASCEND_RT_VISIBLE_DEVICES={self.config['visible_devices']}; "
             )
+            # 单/双卡由 config.yaml 的 quantization_visible_devices 控制，脚本无需改动：
+            #   单卡 "6"     → device_id_arg 为空串，不传 --device_id（默认逻辑设备 0）
+            #   多卡 "6,7"   → 传 --device_id 0 1，msmodelslim 走 DP_LAYER_WISE 并行量化
+            # 注意：当前 msmodelslim 26.1.0 双卡 DP_LAYER_WISE 调不通，保持单卡配置。
+            visible_devices = self.config['visible_devices']
+            num_devices = len([d for d in visible_devices.split(',') if d.strip()])
+            device_id_arg = ""
+            if num_devices > 1:
+                # 若配置的为双卡，则此处device_id应为0 1，及device_id为逻辑卡编号，只能从0开始
+                # ASCEND_RT_VISIBLE_DEVICES=6,7 + 不传--device_id	双卡可见，但单卡（物理6）量化
+                # ASCEND_RT_VISIBLE_DEVICES=6,7 + --device_id 0 1	物理 6、7 双卡 DP 并行量化
+                device_id_str = ' '.join(str(i) for i in range(num_devices))
+                device_id_arg = f"--device_id {device_id_str} "
+            # 注：cmd元组元素命令行间，需有空格
             cmd = (
                 f"msmodelslim quant "
                 f"--model_path {self.base_model_path} "
                 f"--save_path {self.output_weights_path} "
                 f"--config_path {self.output_config_path} "
                 f"--device {self.config['device']} "
+                f"{device_id_arg}"
                 f"--model_type {self.config['model_type']} "
                 f"--trust_remote_code {self.config['trust_remote_code']}"
             )
             full_cmd = env_prefix + cmd
+
+            # todo 添加sleep，验证MO敏感度进程是否在NPU卡上有残留进程等
+            logger.info(f">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>wy debug sleep 1min...")
+            import time
+            time.sleep(60)
+            logger.info(f">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>wy debug sleep end. Begin to "
+                        f"quantize...")
+            logger.info(f">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>full_cmd: {full_cmd}")
+
             success, stdout, stderr = ShellRunner.run_cmd(full_cmd, timeout=36000, log_path=self.quant_log_path)
             if not success:
                 logger.error(f"Modelslim quantization failed. Stderr: {stderr}")
+                # shell.py 把 stderr 合并到 stdout（stderr=subprocess.STDOUT），
+                # 真实错误在 stdout 里，必须回显才能定位 msmodelslim 报错。
+                if stdout:
+                    tail = "\n".join(stdout.splitlines()[-80:])
+                    logger.error(f"Modelslim stdout (tail 80 lines):\n{tail}")
                 raise Exception("Modelslim failed.")
             logger.info("Quantization finished successfully.")
             return self.output_weights_path
@@ -652,6 +730,9 @@ class LLMCompressorQuantizer(BaseQuantizer):
             success, stdout, stderr = ShellRunner.run_cmd(full_cmd, timeout=10800, log_path=self.quant_log_path)
             if not success:
                 logger.error(f"LLMCompressor quantization failed. Stderr: {stderr}")
+                if stdout:
+                    tail = "\n".join(stdout.splitlines()[-80:])
+                    logger.error(f"LLMCompressor stdout (tail 80 lines):\n{tail}")
                 raise Exception("LLMCompressor failed.")
             logger.info("Quantization finished successfully.")
             return self.output_weights_path

@@ -1,6 +1,7 @@
 import copy
 import os
 import re
+import shlex
 import time
 import json
 import csv
@@ -19,7 +20,8 @@ class AisBencher:
     """
 
     def __init__(
-        self, eval_config, server_config, quantized_model_path, current_run_dir, run_id
+        self, eval_config, server_config, quantized_model_path, current_run_dir, run_id,
+        child_cwd=None,
     ):
         """
         Args:
@@ -28,12 +30,15 @@ class AisBencher:
             quantized_model_path (str): 本轮量化权重的保存目录/文件
             current_run_dir (str): 工作区当前运行目录，用于保存日志
             run_id (int): 当前 Trial 编号
+            child_cwd (str): ais_bench 子进程的工作目录（2026-12-04 新增，通常为 workspace_base_dir）。
+                ais_bench 会把 tmp/ 建在工作目录下，传 None 时沿用当前工作目录（原来的行为）。
         """
         self.eval_config = eval_config or {}
         self.server_config = server_config or {}
         self.quantized_model_path = quantized_model_path
         self.current_run_dir = current_run_dir
         self.run_id = run_id
+        self.child_cwd = child_cwd
 
         self.ais_config = self.eval_config.get("aisbench", {})
         self.datasets = self.eval_config.get("datasets", {})
@@ -57,6 +62,12 @@ class AisBencher:
         self.default_metric_keys = self.ais_config.get(
             "default_metric_keys", ["final_accuracy", "accuracy", "score"]
         )
+
+        # 方案B：warmup 失败检测标志。
+        # 当 AISBench 输出含 vLLM 服务端错误信号（Internal Server Error /
+        # No available shared memory broadcast block / warmup failed / 500）
+        # 且精度为 0.0 时置 True，供 engine.py 判断是否需要重启 vLLM 重跑。
+        self.last_warmup_failed = False
 
         # vLLM service 信息
         self.served_model_name = self._resolve_served_model_name()
@@ -117,7 +128,10 @@ class AisBencher:
                     results[alias] = 0.0
                     continue
 
-                success, stdout, stderr = ShellRunner.run_cmd(cmd, timeout=self.timeout)
+                success, stdout, stderr = ShellRunner.run_cmd(
+                    cmd, timeout=self.timeout, cwd=self.child_cwd
+                )
+                combined_log = stdout + "\n" + stderr
                 log_file = self._write_log(alias, cmd, stdout, stderr)
 
                 if not success:
@@ -125,6 +139,13 @@ class AisBencher:
                         f"AISBench command failed for {alias}. See log: {log_file}"
                     )
                     results[alias] = 0.0
+                    # 方案B：命令失败也可能是 vLLM warmup hang 导致的超时。
+                    if self._detect_warmup_failure(combined_log):
+                        self.last_warmup_failed = True
+                        logger.warning(
+                            f"Warmup failure signals detected for {alias}. "
+                            "Will trigger vLLM restart + re-benchmark if retry budget remains."
+                        )
                     # 如果命令失败，也视作不达标，触发早停检查
                     if early_stop_fn and not early_stop_fn(alias, 0.0):
                         break
@@ -132,12 +153,12 @@ class AisBencher:
 
                 # 尝试从输出文件中解析结果
                 accuracy, result_data = self._parse_results_from_files(
-                    stdout + "\n" + stderr, alias, dataset_cfg
+                    combined_log, alias, dataset_cfg
                 )
                 if accuracy is None:
                     # 如果文件解析失败，回退到日志解析
                     accuracy = self._parse_accuracy(
-                        stdout + "\n" + stderr, alias, dataset_cfg
+                        combined_log, alias, dataset_cfg
                     )
                     logger.warning(
                         f"Failed to parse results from files for {alias}, using log parsing fallback."
@@ -145,6 +166,14 @@ class AisBencher:
 
                 logger.info(f"AISBench result for {alias}: {accuracy}")
                 results[alias] = accuracy
+
+                # 方案B：精度为 0.0 且日志含 warmup 失败信号 → 标记待重启
+                if accuracy == 0.0 and self._detect_warmup_failure(combined_log):
+                    self.last_warmup_failed = True
+                    logger.warning(
+                        f"AISBench accuracy=0.0 with warmup failure signals for {alias}. "
+                        "Will trigger vLLM restart + re-benchmark if retry budget remains."
+                    )
 
                 # 保存解析的结果数据
                 if result_data:
@@ -320,6 +349,12 @@ class AisBencher:
         if extra_str:
             cmd = f"{cmd} {extra_str}"
 
+        # 评测结果目录显式指到 workspace_base_dir 下（aisbench_work_dir）。
+        # 不传时 ais_bench 用相对启动目录的 outputs/default。extra_args 里已经写了 -w/--work-dir 时不重复传。
+        work_dir = self.ais_config.get("work_dir")
+        if work_dir and not re.search(r"(^|\s)(-w|--work-dir)(\s|=|$)", extra_str):
+            cmd = f"{cmd} --work-dir {shlex.quote(str(work_dir))}"
+
         # 特殊数据集需要合并多个子数据集时，追加 --merge-ds
         # 这里同时对数据集别名和 config_name 做判断，以兼容不同配置风格。
         alias_lower = (dataset_alias or "").lower()
@@ -360,14 +395,18 @@ class AisBencher:
         match = re.search(pattern, logs, re.IGNORECASE)
         if match:
             output_path = match.group(1).strip()
-            # 如果是相对路径，需要基于当前工作目录解析
+            # 如果是相对路径，需要基于命令执行的工作目录解析
             if not os.path.isabs(output_path):
-                # 尝试从命令执行的工作目录查找
-                cwd = os.getcwd()
-                abs_path = os.path.join(cwd, output_path)
-                if os.path.exists(abs_path):
-                    return abs_path
-                return output_path
+                # 依次尝试子进程的工作目录（新）和当前工作目录
+                candidates = []
+                if self.child_cwd:
+                    candidates.append(self.child_cwd)
+                candidates.append(os.getcwd())
+                for base in candidates:
+                    abs_path = os.path.join(base, output_path)
+                    if os.path.exists(abs_path):
+                        return abs_path
+                return os.path.join(candidates[0], output_path)
             return output_path
         return None
 
@@ -748,6 +787,58 @@ class AisBencher:
     # ------------------------------------------------------------------ #
     # helpers
     # ------------------------------------------------------------------ #
+    def _detect_warmup_failure(self, logs: str) -> bool:
+        """
+        方案B：检测 warmup/服务端故障信号。
+
+        检查两个来源：
+        1. AISBench 的 stdout+stderr（命令输出）
+        2. vLLM 日志文件（含 EngineCore 的 shm_broadcast 超时信号）
+
+        Trial 2/3 的 NPU graph replay hang 表现为：
+        - "No available shared memory broadcast block found in 60s"（vLLM EngineCore hang）
+          此信号只在 vLLM 日志中，不在 AISBench stdout 中！
+        - "Internal Server Error"（AISBench 收到 vLLM 500）
+        - "event wait timeout" / "error 507011"（NPU driver 超时）
+        - "leaked shared_memory objects"
+
+        命中任一信号即判定为 warmup 失败，触发 engine.py 的重启重试逻辑。
+        """
+        signals = [
+            "no available shared memory broadcast block",
+            "internal server error",
+            "event wait timeout",
+            "error 507011",
+            "leaked shared_memory",
+        ]
+
+        # 来源 1：AISBench stdout+stderr
+        if logs and isinstance(logs, str):
+            logs_lower = logs.lower()
+            for sig in signals:
+                if sig in logs_lower:
+                    return True
+
+        # 来源 2：vLLM 日志文件（关键！shm_broadcast 超时信号只在这里）
+        vllm_log_path = os.path.join(self.current_run_dir, "vllm_server.log")
+        if os.path.exists(vllm_log_path):
+            try:
+                # 只读最后 200 行（warmup hang 信号在日志末尾）
+                with open(vllm_log_path, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()
+                tail = "".join(lines[-200:]).lower()
+                for sig in signals:
+                    if sig in tail:
+                        logger.warning(
+                            f"Warmup failure signal '{sig}' detected in vLLM log: "
+                            f"{vllm_log_path}"
+                        )
+                        return True
+            except Exception as exc:
+                logger.debug(f"Failed to read vLLM log for warmup detection: {exc}")
+
+        return False
+
     def _resolve_served_model_name(self) -> str:
         args = self.server_config.get("args", {})
         for key in ("served-model-name", "served_model_name"):
